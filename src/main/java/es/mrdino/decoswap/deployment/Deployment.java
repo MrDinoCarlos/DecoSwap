@@ -15,6 +15,7 @@ public final class Deployment {
   private TransactionState state;
   private final Map<BlockKey, String> expectedBlocks = new LinkedHashMap<>();
   private final Map<Integer, UUID> spawnedEntities = new LinkedHashMap<>();
+  private final Set<BlockKey> entityLocations = new LinkedHashSet<>();
 
   public Deployment(
       UUID id,
@@ -89,7 +90,26 @@ public final class Deployment {
     expectedBlocks.put(key, data);
   }
 
+  public void replaceExpected(Map<BlockKey, String> values) {
+    expectedBlocks.clear();
+    expectedBlocks.putAll(values);
+  }
+
   public void spawned(int localId, UUID uuid) {
     spawnedEntities.put(localId, uuid);
+  }
+
+  public void replaceSpawned(Map<Integer, UUID> values) {
+    spawnedEntities.clear();
+    spawnedEntities.putAll(values);
+  }
+
+  public Set<BlockKey> entityLocations() {
+    return Collections.unmodifiableSet(entityLocations);
+  }
+
+  public void replaceEntityLocations(Collection<BlockKey> locations) {
+    entityLocations.clear();
+    entityLocations.addAll(locations);
   }
 }

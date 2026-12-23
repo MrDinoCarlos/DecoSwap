@@ -1,6 +1,7 @@
 package es.mrdino.decoswap.serialization.block;
 
 import es.mrdino.decoswap.config.PluginConfig;
+import es.mrdino.decoswap.compat.XmasLightsIntegration;
 import es.mrdino.decoswap.decoration.Anchor;
 import es.mrdino.decoswap.decoration.BlockRecord;
 import java.util.*;
@@ -52,6 +53,9 @@ public final class BlockSerializerRegistry {
   }
 
   public BlockRecord capture(Block block, Anchor anchor) throws Exception {
+    String original = XmasLightsIntegration.originalBlock(block);
+    if (original != null) return new BlockRecord(block.getX() - (int)Math.floor(anchor.x()),
+        block.getY() - (int)Math.floor(anchor.y()), block.getZ() - (int)Math.floor(anchor.z()), original, new byte[0], Map.of(), Map.of());
     BlockState state = block.getState();
     Map<String, String> properties = new LinkedHashMap<>();
     Map<Integer, byte[]> items = new LinkedHashMap<>();
@@ -82,7 +86,8 @@ public final class BlockSerializerRegistry {
     int x = block.getX() - (int) Math.floor(anchor.x()),
         y = block.getY() - (int) Math.floor(anchor.y()),
         z = block.getZ() - (int) Math.floor(anchor.z());
-    return new BlockRecord(x, y, z, block.getBlockData().getAsString(true), pdc, properties, items);
+    // Keep every property (including waterlogged) explicit in templates and rollback snapshots.
+    return new BlockRecord(x, y, z, block.getBlockData().getAsString(), pdc, properties, items);
   }
 
   public void apply(

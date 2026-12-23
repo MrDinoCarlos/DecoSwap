@@ -1,9 +1,9 @@
 name: DecoSwap
 version: '${version}'
 main: es.mrdino.decoswap.DecoSwapPlugin
-description: DecoSwap 0.1.x — reusable world decorations with exact selection and safe rollback.
+description: DecoSwap — reusable world decorations with exact selection and safe rollback.
 website: https://mrdino.es/
-api-version: '1.21.4'
+api-version: '${apiVersion}'
 authors: [MrDinoCarlos]
 softdepend: [EasyArmorStands]
 commands:

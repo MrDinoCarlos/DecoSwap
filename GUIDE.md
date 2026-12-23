@@ -1,6 +1,6 @@
 # DecoSwap quick guide
 
-DecoSwap 0.1.3 is designed around four readable actions:
+DecoSwap 0.1.17 is designed around four readable actions:
 
 ```mermaid
 flowchart LR
@@ -14,18 +14,18 @@ flowchart LR
 
 ## First decoration
 
-1. Run `/ds wand`.
+1. Click **Get selector** in `/ds gui`, or run `/ds wand`.
 2. Use `/ds mode object`.
 3. Click each block and entity that belongs to the decoration. The blue Display wireframes are private to you.
 4. Run `/ds save SpawnChristmas`.
 
 The Anchor step is optional. New templates use the player's current position. Existing templates keep their original home position when updated.
 
-`/ds save` never removes world objects. Use `/ds pack SpawnChristmas` only when the selected objects should be removed after the file is safely written.
+`/ds save` never removes world objects. Use `/ds edit SpawnChristmas` to load the current model before adding or removing selections. Use `/ds save SpawnChristmas --hide` (or `/ds pack SpawnChristmas`) when the selected objects should be removed after the file is safely written.
 
 ## Region convenience selection
 
-Use `/ds mode region`, then left click Position 1 and right click Position 2. Import the cuboid with one of:
+Use `/ds mode region`, then left click Position 1 and right click Position 2. Saving or switching away from REGION automatically adds its blocks and entities to the current selection. Continue in OBJECT mode to add blocks or entities outside the region, or remove individual objects inside it. Both `/ds mode` and Sneak + swap hand retain the selection and region corners. To import only one category, use one of:
 
 ```text
 /ds select region all
@@ -33,7 +33,7 @@ Use `/ds mode region`, then left click Position 1 and right click Position 2. Im
 /ds select region entities
 ```
 
-The imported content becomes an exact object list. It is safe to remove individual objects afterward.
+The imported content becomes an exact object list, deduplicated with previously selected objects. Marking another region adds to this list. Returning to REGION and saving preserves individual removals and category filters; new corners or an explicit import start another import. Scans are applied as a single undoable change and leave the previous selection intact if cancelled or over a limit. Use `/ds clear` to reset the current selection and region positions, or `/ds deselect` to also exit edit mode and remove all selection outlines. The main GUI has a **Deselect everything** button.
 
 ## Place and restore
 
@@ -55,13 +55,13 @@ You can also use `/ds group deploy Christmas2026` and `/ds group restore Christm
 
 ## Updating edits
 
-After changing a saved block, armor stand, Display Entity, item frame, sign, or other decoration object, DecoSwap detects the affected home template automatically. Admins see red Display outlines and a localized chat report with the object name and coordinates. You can also request an immediate scan with:
+After changing a block, armor stand, Display Entity, item frame, sign, or other object in an active home deployment, DecoSwap detects the affected coordinates automatically. Hidden templates are not scanned. Admins see red Display outlines and a localized chat report with the object name and coordinates. You can also request an immediate scan with:
 
 ```text
 /ds changes SpawnChristmas
 ```
 
-Changed blocks and found entities are outlined red for administrators. Missing entities are marked at their expected location and listed by type/name and coordinates, never by raw UUID. Select changed or missing objects with the wand, then run `/ds save SpawnChristmas` to update. Add `--force` when you intentionally want to confirm an overwrite: `/ds save SpawnChristmas --force`.
+Changed blocks and found entities are outlined red for administrators. Missing entities are marked at their expected location and listed by type/name and coordinates, never by raw UUID. Run `/ds save SpawnChristmas` to accept the current state automatically; selecting the red error is not required. Use `/ds save SpawnChristmas --hide` to save and remove all current objects from the template location.
 
 Saving an existing name updates the template and creates a backup when enabled. It does not remove anything from the world.
 

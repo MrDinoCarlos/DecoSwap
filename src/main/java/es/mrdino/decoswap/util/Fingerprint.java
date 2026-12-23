@@ -21,6 +21,9 @@ public final class Fingerprint {
           .sorted(EntityRecord.ORDER)
           .forEach(
               e -> {
+                if (e.properties().containsKey(es.mrdino.decoswap.compat.XmasLightsIntegration.CONTENT)) {
+                  update(digest, entity(e)); return;
+                }
                 update(
                     digest,
                     e.localId()
@@ -38,6 +41,9 @@ public final class Fingerprint {
                 new TreeMap<>(e.items())
                     .forEach(
                         (k, v) -> {
+                          if (k.equals(
+                              es.mrdino.decoswap.serialization.entity.EntitySerializerRegistry
+                                  .SNAPSHOT_ITEM_KEY)) return;
                           update(digest, k);
                           updateBytes(digest, v);
                         });
@@ -73,6 +79,11 @@ public final class Fingerprint {
   public static String entity(EntityRecord entity) {
     try {
       MessageDigest digest = MessageDigest.getInstance("SHA-256");
+      String managed = entity.properties().get(es.mrdino.decoswap.compat.XmasLightsIntegration.CONTENT);
+      if (managed != null) {
+        update(digest, entity.localId() + ":" + entity.x() + "," + entity.y() + "," + entity.z() + ":" + managed);
+        return HexFormat.of().formatHex(digest.digest());
+      }
       update(
           digest,
           entity.localId()
@@ -100,6 +111,9 @@ public final class Fingerprint {
       new TreeMap<>(entity.items())
           .forEach(
               (k, v) -> {
+                if (k.equals(
+                    es.mrdino.decoswap.serialization.entity.EntitySerializerRegistry
+                        .SNAPSHOT_ITEM_KEY)) return;
                 update(digest, k);
                 updateBytes(digest, v);
               });

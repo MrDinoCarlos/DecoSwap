@@ -49,8 +49,7 @@ final class CoreBlockStateSerializer implements BlockStateSerializer<BlockState>
       p.put("banner.count", Integer.toString(n));
     }
     if (state instanceof Skull skull) {
-      if (skull.getPlayerProfile() != null)
-        p.put("skull.profile", skull.getPlayerProfile().getUniqueId().toString());
+      SkullProfileCodec.capture(skull, p);
       p.put("skull.rotation", skull.getRotation().name());
     }
     if (state instanceof CreatureSpawner s) {
@@ -111,12 +110,7 @@ final class CoreBlockStateSerializer implements BlockStateSerializer<BlockState>
         if (type != null) banner.addPattern(new Pattern(color, type));
       }
     }
-    if (state instanceof Skull skull && p.containsKey("skull.profile")) {
-      try {
-        skull.setOwnerProfile(Bukkit.createPlayerProfile(UUID.fromString(p.get("skull.profile"))));
-      } catch (Exception ignored) {
-      }
-    }
+    if (state instanceof Skull skull) SkullProfileCodec.apply(skull, p, Bukkit::createProfileExact);
     if (state instanceof CreatureSpawner s) {
       String key = p.get("spawner.type");
       if (key != null && !key.isBlank()) {
@@ -146,7 +140,12 @@ final class CoreBlockStateSerializer implements BlockStateSerializer<BlockState>
         c.setCookTimeTotal(i, parse(p, "campfire.total." + i, 0));
       }
     }
-    if (state instanceof Lockable l) l.setLock(p.getOrDefault("lock", ""));
+    if (state instanceof Lockable l) {
+      String lock = p.get("lock");
+      // Paper 1.21.4 builds an invalid CUSTOM_NAME predicate for setLock("").
+      // Null explicitly removes the lock and also repairs existing empty-key snapshots.
+      l.setLock(lock == null || lock.isEmpty() ? null : lock);
+    }
     if (state instanceof Nameable n && p.containsKey("customName"))
       n.customName(JSON.deserialize(p.get("customName")));
   }

@@ -66,18 +66,18 @@ Entrega el resultado en este orden:
 ### Identidad
 
 - **Nombre:** DecoSwap
-- **Versión documentada:** 0.1.3
+- **Versión documentada:** 0.1.17
 - **Tipo:** plugin de Paper para Minecraft
 - **Autor:** MrDinoCarlos
 - **Web:** https://mrdino.es/
 - **GitHub:** https://github.com/MrDinoCarlos
 - **Wiki pública indicada por el proyecto:** https://github.com/MrDinoCarlos/DecoSwap/wiki
-- **Licencia:** PolyForm Noncommercial License 1.0.0; permite uso, estudio, modificación y distribución para fines no comerciales, pero no permite uso comercial
+- **Licencia:** PolyForm Noncommercial License 1.0.0. Permite consultar, estudiar, compilar, modificar y redistribuir el código y el plugin para los fines no comerciales permitidos por sus términos, conservando la licencia o su URL y los avisos `Required Notice:`. La autorización no comercial no cubre modificaciones ni redistribución con fines comerciales; cualquier autorización adicional debe obtenerse del titular. Los términos también definen permisos específicos para organizaciones sin ánimo de lucro y entidades públicas. Es código disponible (*source-available*), no código abierto según la definición de la OSI. Se incluye en ambos JAR como `META-INF/LICENSE`; las nuevas copias desde 0.1.16 usan estos términos y las anteriores mantienen su licencia correspondiente.
 - **Comando principal:** `/decoswap`
 - **Alias corto:** `/ds`
 - **Dependencia opcional:** EasyArmorStands
 - **Resource pack obligatorio:** no
-- **WorldEdit, FAWE, ProtocolLib, WorldGuard y plugins de schematics:** no son necesarios ni se usan en 0.1.3
+- **WorldEdit, FAWE, ProtocolLib, WorldGuard y plugins de schematics:** no son necesarios ni se usan en 0.1.17
 
 ### Short description recomendada
 
@@ -206,6 +206,9 @@ Usa este árbol como estructura principal. Los nombres son sugerencias de págin
 - Menú de Decorations
 - Menú de Groups
 - Menú de despliegues activos
+- Botón para recibir directamente el selector configurado
+- Botón para deseleccionar y salir del modo de edición
+- Clic izquierdo para colocar y clic derecho para ocultar cada Decoration, con acciones coloreadas
 - Paginación
 - Selector de iconos de Groups
 - Texturas personalizadas de Mojang
@@ -313,7 +316,7 @@ Usa este árbol como estructura principal. Los nombres son sugerencias de págin
 
 ### 17. Changelog
 
-- Changelog de 0.1.3
+- Changelog acumulativo 0.1.X e historial verificado hasta 0.1.17
 - Plantilla para futuras versiones
 - Cambios incompatibles
 - Migraciones de datos
@@ -395,6 +398,8 @@ Los comandos siguientes deben aparecer en la wiki. Las páginas de comandos debe
 | `/ds wand` | Entregar la herramienta de selección identificada por PDC. |
 | `/ds mode <object\|region\|anchor>` | Cambiar el modo de selección. |
 | `/ds select info` | Mostrar cantidades exactas seleccionadas. |
+| `/ds clear` | Limpiar la selección y las posiciones de región actuales. |
+| `/ds deselect` | Restablecer selección, edición, análisis de región y contornos. |
 | `/ds select clear` | Limpiar bloques y entidades seleccionados. |
 | `/ds select region [blocks\|entities\|all]` | Importar el cubo actual en la selección exacta. |
 | `/ds select blocks` | Conservar solo bloques. |
@@ -406,6 +411,7 @@ Los comandos siguientes deben aparecer en la wiki. Las páginas de comandos debe
 | `/ds anchor info` | Consultar el Anchor actual. |
 | `/ds anchor clear` | Ocultar y limpiar el Anchor. |
 | `/ds save <name> [--force]` | Guardar o actualizar una Decoration sin retirar objetos. |
+| `/ds edit <name>` | Cargar los objetos actuales de una Decoration para añadir o quitar selecciones sin reemplazar el resto. |
 | `/ds update <name>` | Alias explícito para actualizar una Decoration. |
 | `/ds pack <name> [--keep-world]` | Guardar o actualizar y retirar los objetos exactos, salvo que se conserve el mundo. |
 | `/ds changes <name>` | Escanear una Decoration y mostrar cambios. |
@@ -473,7 +479,7 @@ Los datos peligrosos también dependen de la configuración global. La captura d
 
 ## Configuración verificada
 
-El archivo es `plugins/DecoSwap/config.yml`. Los valores indicados son los valores documentados en 0.1.3.
+El archivo es `plugins/DecoSwap/config.yml`. Los valores indicados son los valores documentados en 0.1.17.
 
 | Ruta | Valor por defecto | Efecto |
 |---|---:|---|
@@ -485,7 +491,7 @@ El archivo es `plugins/DecoSwap/config.yml`. Los valores indicados son los valor
 | `selection.max-blocks` | `500000` | Máximo de bloques seleccionados. |
 | `selection.max-entities` | `10000` | Máximo de entidades seleccionadas. |
 | `visuals.enabled` | `true` | Activa visuales temporales. |
-| `visuals.block-outline-limit` | `200` | Límite de contornos individuales de bloques. |
+| `visuals.block-outline-limit` | `200` | Límite de prismas exactos de selección mostrados. |
 | `visuals.entity-outline-limit` | `200` | Límite de contornos individuales de entidades. |
 | `visuals.detail-radius` | `48` | Radio de detalle visual. |
 | `visuals.region-outline` | `true` | Muestra contorno de región. |
@@ -528,7 +534,8 @@ Durante el arranque y `/ds reload`, los valores nuevos se fusionan automáticame
 - Los visuales son `BlockDisplay` y `TextDisplay` temporales, etiquetados con PDC y visibles solo para el propietario.
 - Los visuales se limpian al borrar la selección, salir, cambiar de mundo, desactivar el plugin y arrancar limpiando huérfanos.
 - DecoSwap no usa partículas.
-- Las selecciones pequeñas reciben contornos por objeto; las grandes usan un contorno agregado.
+- Los bloques unidos por caras forman prismas exactos cuando llenan un rectángulo o cuboide; diagonales y huecos permanecen separados.
+- Los cambios rojos se dibujan aparte y solo rodean coordenadas modificadas.
 
 ### Decorations
 
@@ -623,36 +630,9 @@ Eventos públicos disponibles en el paquete `es.mrdino.decoswap.api.event`:
 
 ## Changelog verificado
 
-El repositorio contiene documentación y configuración para la versión `0.1.3`, pero no contiene un historial de versiones separado ni notas verificadas para versiones anteriores. Por tanto, la wiki debe empezar con una entrada prudente:
+El historial actual está en [CHANGELOG.md](CHANGELOG.md). Incluye la implementación inicial registrada como 0.1.3, los cambios de los builds 0.1.12–0.1.17 y las mejoras cuya versión individual no se puede reconstruir. No inventa fechas de publicación ni entradas para versiones sin historial verificable. El commit inicial `833d99c` tiene fecha 30 de septiembre de 2026; esa fecha identifica el registro de Git, no un lanzamiento público.
 
-### 0.1.3
-
-- Versión documentada del plugin.
-- Incluye selección exacta de bloques y entidades.
-- Incluye Decorations, Groups, Anchor, despliegue, restauración y snapshots.
-- Incluye detección de cambios con visuales rojos para administradores.
-- Incluye GUI localizada, libro de guía y soporte `en_US`/`es_ES`.
-- Incluye recuperación de transacciones incompletas y backups automáticos.
-- Incluye integración opcional con EasyArmorStands.
-- Compatibilidad objetivo: Paper 1.21.4, versiones posteriores de 1.21.x y Paper 26.1.x–26.3, pendiente de certificación individual.
-
-No afirmes que estos puntos son una lista exhaustiva de cambios de la versión si no aparece un changelog oficial. Para futuras versiones usa esta plantilla:
-
-```markdown
-## <versión> — <fecha>
-
-### Añadido
-- <cambio verificado>
-
-### Modificado
-- <cambio verificado>
-
-### Corregido
-- <problema verificado>
-
-### Compatibilidad y migración
-- <cambio de servidor, Java, esquema, permiso o configuración>
-```
+[CHANGELOG_DISCORD_EN.txt](CHANGELOG_DISCORD_EN.txt) contiene el resumen acumulativo en inglés con las etiquetas 🆕, 🛠️ y 🔧, listo para copiar como anuncio. Los exports por familia, requisitos de Java y comprobaciones reales se describen en [EXPORTS.md](EXPORTS.md). Cada paquete genera su propio `compatibility-report.json`.
 
 ## Fuentes de verdad del repositorio
 
@@ -668,7 +648,7 @@ Usa cada documento para el tema indicado y avisa si dos fuentes entran en confli
 | `STORAGE.md` | Archivos, formatos, migraciones y backups. |
 | `MANUAL_TESTING.md` | Comportamiento verificable y matriz manual. |
 | `src/main/resources/plugin.yml` | Nombre, versión expandida, comando, dependencia y permisos registrados. |
-| `src/main/resources/config.yml` | Valores de configuración de 0.1.3. |
+| `src/main/resources/config.yml` | Valores de configuración de 0.1.17. |
 | `src/main/resources/lang/es_ES.yml` | Mensajes y términos en español. |
 | `src/main/resources/lang/en_US.yml` | Mensajes y términos en inglés. |
 | `src/main/java/.../DecoSwapCommand.java` | Rutas de ejecución, aliases y validaciones de comandos. |

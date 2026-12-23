@@ -1,9 +1,11 @@
 package es.mrdino.decoswap.serialization.entity;
 
 import es.mrdino.decoswap.DecoSwapPlugin;
+import es.mrdino.decoswap.compat.XmasLightsIntegration;
 import es.mrdino.decoswap.config.PluginConfig;
 import es.mrdino.decoswap.decoration.Anchor;
 import es.mrdino.decoswap.decoration.EntityRecord;
+import es.mrdino.decoswap.util.DecorationEntities;
 import es.mrdino.decoswap.util.Rotation;
 import java.util.*;
 import org.bukkit.*;
@@ -12,6 +14,7 @@ import org.bukkit.persistence.PersistentDataContainer;
 import org.bukkit.plugin.java.JavaPlugin;
 
 public final class EntitySerializerRegistry {
+  public static final String SNAPSHOT_ITEM_KEY = "_entity.snapshot";
   private final List<EntitySerializer<?>> serializers = new ArrayList<>();
   private final Set<EntityType> warnedTypes = EnumSet.noneOf(EntityType.class);
   private PluginConfig config;
@@ -38,8 +41,7 @@ public final class EntitySerializerRegistry {
 
   public EntityRecord capture(
       Entity entity, Anchor anchor, int localId, Map<UUID, Integer> localIds) throws Exception {
-    if (entity instanceof Player
-        || entity.getPersistentDataContainer().has(DecoSwapPlugin.VISUAL_KEY))
+    if (!DecorationEntities.isCapturable(entity))
       throw new IllegalArgumentException("Unsupported transient/player entity");
     Map<String, String> props = new LinkedHashMap<>();
     Map<String, byte[]> items = new LinkedHashMap<>();
@@ -56,6 +58,17 @@ public final class EntitySerializerRegistry {
         captureUnchecked(s, entity, props, items);
         break;
       }
+    try {
+      EntitySnapshot snapshot = entity.createSnapshot();
+      if (snapshot != null)
+        items.put(
+            SNAPSHOT_ITEM_KEY,
+            snapshot.getAsString().getBytes(java.nio.charset.StandardCharsets.UTF_8));
+    } catch (RuntimeException error) {
+      plugin
+          .getLogger()
+          .fine("Could not create exact snapshot for " + entity.getType() + ": " + error.getMessage());
+    }
     PersistentDataContainer clean =
         entity.getPersistentDataContainer().getAdapterContext().newPersistentDataContainer();
     entity.getPersistentDataContainer().copyTo(clean, true);
@@ -74,6 +87,7 @@ public final class EntitySerializerRegistry {
     Integer leash = null;
     if (entity instanceof LivingEntity l && l.isLeashed() && l.getLeashHolder() != null)
       leash = localIds.get(l.getLeashHolder().getUniqueId());
+    XmasLightsIntegration.capture(entity, anchor, props, items);
     return new EntityRecord(
         localId,
         entity.getType().getKey().toString(),
@@ -98,6 +112,11 @@ public final class EntitySerializerRegistry {
       UUID decorationId,
       UUID deploymentId)
       throws Exception {
+    return spawn(record, world, target, rotation, decorationId, deploymentId, null);
+  }
+
+  public Entity spawn(EntityRecord record, World world, Anchor target, Rotation rotation,
+      UUID decorationId, UUID deploymentId, UUID actor) throws Exception {
     NamespacedKey key = NamespacedKey.fromString(record.type());
     EntityType type = key == null ? null : Registry.ENTITY_TYPE.get(key);
     if (type == null || !type.isSpawnable() || type == EntityType.PLAYER)
@@ -111,7 +130,8 @@ public final class EntitySerializerRegistry {
             target.z() + r[1],
             target.yaw() + record.yaw() + rotation.degrees(),
             target.pitch() + record.pitch());
-    Entity entity = world.spawnEntity(location, type, false);
+    XmasLightsIntegration.beforeSpawn(record, target, rotation, decorationId, deploymentId, actor);
+    Entity entity = spawnExact(record, world, location, type);
     try {
       for (EntitySerializer<?> s : serializers)
         if (s.supports(entity)) {
@@ -143,11 +163,33 @@ public final class EntitySerializerRegistry {
               org.bukkit.persistence.PersistentDataType.INTEGER,
               record.localId());
       for (String tag : record.scoreboardTags()) entity.addScoreboardTag(tag);
+      XmasLightsIntegration.adopt(entity, record, target, rotation, decorationId, deploymentId, actor);
       return entity;
     } catch (Exception e) {
       entity.remove();
       throw e;
     }
+  }
+
+  private Entity spawnExact(EntityRecord record, World world, Location location, EntityType type) {
+    byte[] snapshotData = record.items().get(SNAPSHOT_ITEM_KEY);
+    if (snapshotData != null && snapshotData.length > 0)
+      try {
+        EntitySnapshot snapshot =
+            Bukkit.getEntityFactory()
+                .createEntitySnapshot(
+                    new String(snapshotData, java.nio.charset.StandardCharsets.UTF_8));
+        if (snapshot.getEntityType() == type) return snapshot.createEntity(location);
+      } catch (RuntimeException error) {
+        plugin
+            .getLogger()
+            .warning(
+                "Could not restore exact snapshot for "
+                    + record.type()
+                    + "; using semantic data: "
+                    + error.getMessage());
+      }
+    return world.spawnEntity(location, type, false);
   }
 
   @SuppressWarnings({"rawtypes", "unchecked"})

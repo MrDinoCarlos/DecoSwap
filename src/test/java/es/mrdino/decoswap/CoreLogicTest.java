@@ -6,12 +6,16 @@ import es.mrdino.decoswap.decoration.*;
 import es.mrdino.decoswap.deployment.*;
 import es.mrdino.decoswap.group.DecorationGroup;
 import es.mrdino.decoswap.language.LocaleResolver;
+import es.mrdino.decoswap.selection.PlayerSelection;
+import es.mrdino.decoswap.serialization.entity.EntitySerializerRegistry;
 import es.mrdino.decoswap.storage.BinaryCodec;
 import es.mrdino.decoswap.util.*;
+import es.mrdino.decoswap.visual.BlockOutlineMesher;
 import java.io.IOException;
 import java.time.Instant;
 import java.util.*;
 import org.junit.jupiter.api.Test;
+import org.bukkit.Location;
 
 class CoreLogicTest {
   @Test
@@ -126,6 +130,115 @@ class CoreLogicTest {
         .isNotEqualTo(Fingerprint.decoration(List.of(b), List.of()));
   }
 
+  @Test
+  void exactEntitySnapshotDoesNotCreateFalseChangeReports() {
+    EntityRecord first =
+        new EntityRecord(
+            0,
+            "minecraft:item_display",
+            0,
+            0,
+            0,
+            0,
+            0,
+            Map.of("display.viewRange", "1.0"),
+            Map.of(EntitySerializerRegistry.SNAPSHOT_ITEM_KEY, new byte[] {1}),
+            new byte[0],
+            List.of(),
+            List.of(),
+            null);
+    EntityRecord second =
+        new EntityRecord(
+            0,
+            "minecraft:item_display",
+            0,
+            0,
+            0,
+            0,
+            0,
+            Map.of("display.viewRange", "1.0"),
+            Map.of(EntitySerializerRegistry.SNAPSHOT_ITEM_KEY, new byte[] {2}),
+            new byte[0],
+            List.of(),
+            List.of(),
+            null);
+
+    assertThat(Fingerprint.entity(first)).isEqualTo(Fingerprint.entity(second));
+  }
+
+  @Test
+  void clearingSelectionAlsoClearsRegionAndAnchorState() {
+    PlayerSelection selection = new PlayerSelection();
+    selection.position(1, new Location(null, 1, 2, 3));
+    selection.position(2, new Location(null, 4, 5, 6));
+    selection.anchor(new Anchor(UUID.randomUUID(), "world", 1, 2, 3, 0, 0));
+
+    selection.clear();
+
+    assertThat(selection.blocks()).isEmpty();
+    assertThat(selection.entities()).isEmpty();
+    assertThat(selection.pos1()).isNull();
+    assertThat(selection.pos2()).isNull();
+    assertThat(selection.anchor()).isNull();
+  }
+
+  @Test
+  void deselectCannotRestoreStaleObjectsThroughUndo() {
+    PlayerSelection selection = new PlayerSelection();
+    selection.mode(es.mrdino.decoswap.selection.SelectionMode.REGION);
+    selection.toggle(new BlockKey(UUID.randomUUID(), 1, 2, 3));
+    selection.toggle(UUID.randomUUID());
+    selection.position(1, new Location(null, 1, 2, 3));
+    selection.anchor(new Anchor(UUID.randomUUID(), "world", 1, 2, 3, 0, 0));
+
+    selection.deselect();
+
+    assertThat(selection.blocks()).isEmpty();
+    assertThat(selection.entities()).isEmpty();
+    assertThat(selection.pos1()).isNull();
+    assertThat(selection.anchor()).isNull();
+    assertThat(selection.mode()).isEqualTo(es.mrdino.decoswap.selection.SelectionMode.OBJECT);
+    assertThat(selection.undo()).isFalse();
+  }
+
+  @Test
+  void adjacentSelectionBlocksCollapseIntoExactCuboids() {
+    UUID world = UUID.randomUUID();
+    List<BlockKey> plane =
+        List.of(
+            new BlockKey(world, 0, 0, 0),
+            new BlockKey(world, 1, 0, 0),
+            new BlockKey(world, 0, 1, 0),
+            new BlockKey(world, 1, 1, 0));
+
+    assertThat(BlockOutlineMesher.mesh(plane))
+        .containsExactly(new BlockOutlineMesher.Cuboid(world, 0, 0, 0, 2, 2, 1));
+  }
+
+  @Test
+  void diagonalSelectionBlocksKeepSeparateOutlines() {
+    UUID world = UUID.randomUUID();
+    List<BlockKey> diagonal =
+        List.of(new BlockKey(world, 0, 0, 0), new BlockKey(world, 1, 1, 0));
+
+    assertThat(BlockOutlineMesher.mesh(diagonal)).hasSize(2);
+    assertThat(BlockOutlineMesher.mesh(diagonal).stream().mapToInt(c -> c.volume()).sum())
+        .isEqualTo(diagonal.size());
+  }
+
+  @Test
+  void irregularSelectionMeshNeverIncludesUnselectedBlocks() {
+    UUID world = UUID.randomUUID();
+    List<BlockKey> shape =
+        List.of(
+            new BlockKey(world, 0, 0, 0),
+            new BlockKey(world, 1, 0, 0),
+            new BlockKey(world, 0, 1, 0));
+
+    assertThat(BlockOutlineMesher.mesh(shape).stream().mapToInt(c -> c.volume()).sum())
+        .isEqualTo(shape.size());
+  }
+
   private Decoration sample(int schema) {
     UUID world = UUID.randomUUID();
     BlockRecord block =
@@ -164,7 +277,7 @@ class CoreLogicTest {
         Instant.ofEpochMilli(1),
         Instant.ofEpochMilli(2),
         "1.21.4",
-        "0.1.3",
+        "0.1.10",
         new Anchor(world, "world", 10, 64, 20, 0, 0),
         Bounds.of(blocks, entities),
         "",

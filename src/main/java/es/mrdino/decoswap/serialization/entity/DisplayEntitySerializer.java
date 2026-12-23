@@ -44,7 +44,8 @@ class DisplayEntitySerializer extends GenericEntitySerializer {
     if (d instanceof BlockDisplay b) p.put("blockDisplay.data", b.getBlock().getAsString(true));
     if (d instanceof ItemDisplay i) {
       ItemStack stack = i.getItemStack();
-      if (!stack.isEmpty()) items.put("itemDisplay.item", stack.serializeAsBytes());
+      if (stack != null && !stack.isEmpty())
+        items.put("itemDisplay.item", stack.serializeAsBytes());
       p.put("itemDisplay.transform", i.getItemDisplayTransform().name());
     }
     if (d instanceof TextDisplay t) {
@@ -95,8 +96,8 @@ class DisplayEntitySerializer extends GenericEntitySerializer {
     if (d instanceof BlockDisplay b && p.containsKey("blockDisplay.data"))
       b.setBlock(org.bukkit.Bukkit.createBlockData(p.get("blockDisplay.data")));
     if (d instanceof ItemDisplay i) {
-      if (items.containsKey("itemDisplay.item"))
-        i.setItemStack(ItemStack.deserializeBytes(items.get("itemDisplay.item")));
+      byte[] item = items.get("itemDisplay.item");
+      i.setItemStack(item == null ? null : ItemStack.deserializeBytes(item));
       try {
         i.setItemDisplayTransform(
             ItemDisplay.ItemDisplayTransform.valueOf(p.get("itemDisplay.transform")));

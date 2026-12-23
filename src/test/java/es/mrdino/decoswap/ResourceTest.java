@@ -28,5 +28,6 @@ class ResourceTest {
         .contains("decoswap.admin", "decoswap.restore.force");
     assertThat(config.getInt("operations.blocks-per-tick")).isPositive();
     assertThat(config.getString("conflicts.restore-policy")).isEqualTo("ABORT");
+    assertThat(config.getString("plugin-version")).isEqualTo("1.0.0");
   }
 }

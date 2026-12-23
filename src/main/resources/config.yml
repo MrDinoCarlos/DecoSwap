@@ -4,7 +4,7 @@
 # ┗━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━┛
 # Plugin configuration
 #
-# Version: 0.1.3
+# Version: 1.0.0
 # Author: MrDinoCarlos (Mr.Dino)
 # Website: https://mrdino.es/
 # GitHub: https://github.com/MrDinoCarlos
@@ -14,7 +14,7 @@
 # you changed are preserved. A dated .bak file is created before a merge.
 # ============================================================================
 config-version: 2
-plugin-version: 0.1.3
+plugin-version: 1.0.0
 
 # Language and player locale handling.
 language:
@@ -32,6 +32,7 @@ selection:
 # Temporary editor visuals. These are Display Entities, never particles.
 visuals:
   enabled: true
+  # Maximum exact merged block prisms shown to one editor at once.
   block-outline-limit: 200
   entity-outline-limit: 200
   detail-radius: 48

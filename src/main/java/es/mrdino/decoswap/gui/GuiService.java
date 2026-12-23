@@ -1,16 +1,20 @@
 package es.mrdino.decoswap.gui;
 
 import es.mrdino.decoswap.decoration.*;
+import es.mrdino.decoswap.api.event.DecorationPackEvent;
 import es.mrdino.decoswap.deployment.*;
 import es.mrdino.decoswap.group.*;
 import es.mrdino.decoswap.language.LanguageService;
+import es.mrdino.decoswap.selection.PlayerSelection;
 import es.mrdino.decoswap.selection.SelectionManager;
+import es.mrdino.decoswap.selection.SelectorTool;
 import es.mrdino.decoswap.storage.DecorationRepository;
 import es.mrdino.decoswap.util.Rotation;
 import es.mrdino.decoswap.util.TextureReference;
 import java.time.ZoneId;
 import java.time.format.DateTimeFormatter;
 import java.util.*;
+import java.util.concurrent.CompletableFuture;
 import net.kyori.adventure.text.Component;
 import org.bukkit.*;
 import org.bukkit.entity.Player;
@@ -66,8 +70,10 @@ public final class GuiService implements Listener {
   private final GroupService groupService;
   private final DeploymentEngine deployments;
   private final SelectionManager selections;
+  private final SelectorTool selector;
   private final CustomHeadFactory heads;
   private final Map<UUID, String> iconPrompts = new HashMap<>();
+  private final Set<UUID> pendingHides = new HashSet<>();
 
   public GuiService(
       JavaPlugin plugin,
@@ -78,7 +84,8 @@ public final class GuiService implements Listener {
       GroupRepository groups,
       GroupService groupService,
       DeploymentEngine deployments,
-      SelectionManager selections) {
+      SelectionManager selections,
+      SelectorTool selector) {
     this.plugin = plugin;
     this.lang = lang;
     this.guide = guide;
@@ -88,6 +95,7 @@ public final class GuiService implements Listener {
     this.groupService = groupService;
     this.deployments = deployments;
     this.selections = selections;
+    this.selector = selector;
     this.heads = new CustomHeadFactory(plugin);
   }
 
@@ -99,6 +107,13 @@ public final class GuiService implements Listener {
     inv.setItem(13, head(HEAD_GROUP, lang.component(p, "gui.groups")));
     inv.setItem(15, head(HEAD_ACTIVE, lang.component(p, "gui.active")));
     inv.setItem(20, head(HEAD_SELECTION, lang.component(p, "gui.selection")));
+    inv.setItem(
+        21,
+        headLines(
+            HEAD_CANCEL,
+            lang.component(p, "gui.deselect"),
+            lang.lines(p, "gui.deselect-lore")));
+    inv.setItem(22, selectorIcon(p));
     inv.setItem(24, head(HEAD_HELP, lang.component(p, "gui.help")));
     p.openInventory(inv);
   }
@@ -116,10 +131,11 @@ public final class GuiService implements Listener {
     h.inventory = inv;
     int slot = 0;
     for (Decoration d : page(entries, page)) {
-      boolean active = !deployments.forDecoration(d.uuid()).isEmpty();
+      boolean tracked = deployments.isActiveAtHome(d);
+      boolean visible = tracked && deployments.isVisibleAtHome(d);
       ItemStack icon =
           headLines(
-              HEAD_DECORATION,
+              decorationTexture(d.id()),
               Component.text(d.displayName()),
               lang.lines(
                   p,
@@ -131,9 +147,21 @@ public final class GuiService implements Listener {
                       d.entityCount(),
                       "world",
                       d.homeAnchor().worldName(),
-                      "state",
-                      lang.component(p, active ? "state.active" : "state.inactive"),
-                      "updated",
+                       "state",
+                       lang.component(
+                           p,
+                           tracked
+                               ? visible
+                                   ? "gui.decoration-state.visible"
+                                   : "gui.decoration-state.hidden"
+                               : "gui.decoration-state.saved"),
+                       "right_action",
+                       lang.component(
+                           p,
+                           tracked
+                               ? "gui.decoration-right.restore"
+                               : "gui.decoration-right.save-hide"),
+                       "updated",
                       date(d.modifiedAt()))));
       inv.setItem(slot, icon);
       h.ids.put(slot, d.id());
@@ -223,10 +251,11 @@ public final class GuiService implements Listener {
     h.inventory = inv;
     int slot = 0;
     for (Deployment d : page(entries, page)) {
+      Decoration decoration = decorations.findByUuid(d.decorationId()).orElse(null);
       inv.setItem(
           slot,
           headLines(
-              HEAD_ACTIVE,
+              decoration == null ? HEAD_ACTIVE : decorationTexture(decoration.id()),
               Component.text(d.decorationName()),
               lang.lines(
                   p,
@@ -292,6 +321,21 @@ public final class GuiService implements Listener {
               Map.of("blocks", s.blocks().size(), "entities", s.entities().size()));
           p.closeInventory();
         }
+        case 21 -> {
+          if (!has(p, "decoswap.select")) return;
+          selections.deselect(p);
+          lang.send(p, "selection.deselected");
+          p.closeInventory();
+        }
+        case 22 -> {
+          if (!has(p, "decoswap.wand")) return;
+          p.getInventory()
+              .addItem(selector.create(p))
+              .values()
+              .forEach(item -> p.getWorld().dropItemNaturally(p.getLocation(), item));
+          lang.send(p, "wand.received");
+          p.closeInventory();
+        }
         case 24 -> {
           p.closeInventory();
           guide.open(p);
@@ -324,8 +368,12 @@ public final class GuiService implements Listener {
         confirmDelete(p, id, h.page);
       } else if (e.getClick() == ClickType.MIDDLE) {
         if (!has(p, "decoswap.decoration.changes")) return;
+        if (!deployments.isVisibleAtHome(d)) {
+          lang.send(p, "error.not-active");
+          return;
+        }
         try {
-          DecorationChanges report = decorationService.detectChanges(p, d, selections.get(p));
+          DecorationChanges report = decorationService.detectChanges(p, d, new PlayerSelection());
           selections.showChanges(p, report);
           if (report.isEmpty()) lang.send(p, "changes.none", Map.of("name", d.displayName()));
           else
@@ -343,32 +391,11 @@ public final class GuiService implements Listener {
           error(p, x);
         }
       } else if (e.isShiftClick() && e.isLeftClick()) {
-        if (!has(p, "decoswap.decoration.deploy")) return;
-        p.closeInventory();
-        deployments
-            .deploy(d, d.homeAnchor(), Rotation.NONE, p, null, false)
-            .whenComplete((v, x) -> messageDeploy(p, d, v, x));
-      } else if (e.isRightClick()) {
         if (!has(p, "decoswap.decoration.info")) return;
         lang.send(p, "decoration.info", info(d));
-      } else {
-        if (deployments.forDecoration(d.uuid()).isEmpty()) {
-          if (!has(p, "decoswap.decoration.deploy")) return;
-          p.closeInventory();
-          deployments
-              .deploy(d, d.homeAnchor(), Rotation.NONE, p, null, false)
-              .whenComplete((v, x) -> messageDeploy(p, d, v, x));
-        } else {
-          if (!has(p, "decoswap.decoration.restore")) return;
-          p.closeInventory();
-          List<Deployment> matches = deployments.forDecoration(d.uuid());
-          if (matches.size() == 1)
-            deployments
-                .restore(matches.getFirst(), p, false)
-                .whenComplete((v, x) -> messageRestore(p, d, v, x));
-          else lang.send(p, "error.ambiguous");
-        }
-      }
+      } else if (e.isRightClick()) {
+        hideDecoration(p, d);
+      } else if (e.getClick() == ClickType.LEFT) placeDecoration(p, d);
     } else if (h.menu == Menu.GROUPS && id != null) {
       DecorationGroup g = groups.find(id).orElse(null);
       if (g == null) return;
@@ -409,12 +436,20 @@ public final class GuiService implements Listener {
         if (!has(p, "decoswap.decoration.delete")) return;
         try {
           Decoration d = decorations.find(h.context).orElse(null);
-          if (d != null && !deployments.forDecoration(d.uuid()).isEmpty()) {
-            lang.send(p, "error.active");
-            return;
+          if (d != null) {
+            deployments.detachDecoration(d);
+            for (DecorationGroup group : groups.all()) group.remove(d.id());
+            groups.save();
+            for (Player online : Bukkit.getOnlinePlayers()) {
+              selections.finishEdit(online, d.id());
+              selections.clearChanges(online, d.id());
+            }
           }
           decorations.delete(h.context);
-          lang.send(p, "delete.success", Map.of("name", h.context));
+          lang.send(
+              p,
+              "delete.success",
+              Map.of("name", d == null ? h.context : d.displayName()));
           p.closeInventory();
         } catch (Exception x) {
           error(p, x);
@@ -466,6 +501,120 @@ public final class GuiService implements Listener {
     }
   }
 
+  private void placeDecoration(Player player, Decoration decoration) {
+    if (!has(player, "decoswap.decoration.deploy")) return;
+    if (reportRecovery(player, decoration)) return;
+    if (pendingHides.contains(decoration.uuid()) || deployments.isBusy(decoration.uuid())) {
+      lang.send(player, "error.busy");
+      return;
+    }
+    if (deployments.isVisibleAtHome(decoration)) {
+      lang.send(player, "error.active");
+      for (Deployment deployment : deployments.homeDeployments(decoration))
+        lang.send(player, "deployment.inspect", Map.of("id", deployment.id()));
+      return;
+    }
+    player.closeInventory();
+    deployments
+        .deploy(decoration, decoration.homeAnchor(), Rotation.NONE, player, null, false)
+        .whenComplete((result, error) -> messageDeploy(player, decoration, result, error));
+  }
+
+  private void hideDecoration(Player player, Decoration decoration) {
+    if (reportRecovery(player, decoration)) return;
+    if (pendingHides.contains(decoration.uuid()) || deployments.isBusy(decoration.uuid())) {
+      lang.send(player, "error.busy");
+      return;
+    }
+    List<Deployment> home = new ArrayList<>(deployments.homeDeployments(decoration));
+    if (home.isEmpty()) {
+      if (!has(player, "decoswap.decoration.pack")) return;
+      player.closeInventory();
+      hideSavedOriginal(player, decoration, 0);
+      return;
+    }
+    if (!has(player, "decoswap.decoration.restore")) return;
+    player.closeInventory();
+    home.sort(Comparator.comparing(Deployment::createdAt).reversed());
+    CompletableFuture<Integer> restored = CompletableFuture.completedFuture(0);
+    for (Deployment deployment : home)
+      restored =
+          restored.thenCompose(
+              missing ->
+                  deployments
+                      .restoreOnly(deployment, player, deployments.isPhysicallyHidden(deployment))
+                      .thenApply(result -> missing + result.missingEntities()));
+    restored.whenComplete(
+        (missing, error) ->
+            Bukkit.getScheduler()
+                .runTask(
+                    plugin,
+                    () -> {
+                      if (error != null) error(player, error);
+                      else hideSavedOriginal(player, decoration, missing);
+                    }));
+  }
+
+  private void hideSavedOriginal(Player player, Decoration decoration, int missingEntities) {
+    try {
+      PlayerSelection selected = decorationService.homeSelectionForHide(decoration);
+      if (selected.blocks().isEmpty() && selected.entities().isEmpty()) {
+        if (missingEntities > 0)
+          lang.send(
+              player,
+              "restore.success",
+              Map.of("name", decoration.displayName(), "missing", missingEntities));
+        else lang.send(player, "gui.decoration-hidden", Map.of("name", decoration.displayName()));
+        return;
+      }
+      if (!has(player, "decoswap.decoration.pack")) return;
+      if (!pendingHides.add(decoration.uuid())) {
+        lang.send(player, "error.busy");
+        return;
+      }
+      decorationService
+          .save(player, decoration.displayName(), selected, true, false)
+          .whenComplete(
+              (saved, failure) ->
+                  Bukkit.getScheduler()
+                      .runTask(
+                          plugin,
+                          () -> {
+                            try {
+                              if (failure != null) {
+                                error(player, failure);
+                                return;
+                              }
+                              if (deployments.isActiveAtHome(saved)
+                                  || deployments.isBusy(saved.uuid()))
+                                throw new IllegalStateException("busy");
+                              PlayerSelection current = decorationService.homeSelectionForHide(saved);
+                              if (!current.blocks().equals(selected.blocks())
+                                  || !current.entities().equals(selected.entities()))
+                                throw new IllegalStateException("incomplete-home-decoration");
+                              decorationService.removeSelected(
+                                  Set.copyOf(selected.blocks()), Set.copyOf(selected.entities()));
+                              Bukkit.getPluginManager()
+                                  .callEvent(new DecorationPackEvent(saved, player));
+                              for (Player online : Bukkit.getOnlinePlayers())
+                                selections.clearChanges(online, saved.id());
+                              selections.deselect(player);
+                              lang.send(player, "pack.success", Map.of("name", saved.displayName()));
+                            } catch (Exception failureDuringHide) {
+                              error(player, failureDuringHide);
+                            } finally {
+                              pendingHides.remove(decoration.uuid());
+                            }
+                          }));
+    } catch (IllegalStateException error) {
+      if ("incomplete-home-decoration".equals(error.getMessage()))
+        lang.send(player, "gui.decoration-incomplete");
+      else error(player, error);
+    } catch (Exception error) {
+      error(player, error);
+    }
+  }
+
   private void messageDeploy(Player p, Decoration d, Deployment v, Throwable x) {
     Bukkit.getScheduler()
         .runTask(
@@ -474,7 +623,7 @@ public final class GuiService implements Listener {
               if (x != null) error(p, x);
               else
                 lang.send(
-                    p, "deploy.success", Map.of("name", d.displayName(), "id", v.id().toString()));
+                    p, "deploy.success", Map.of("name", d.displayName(), "id", v.id()));
             });
   }
 
@@ -509,21 +658,44 @@ public final class GuiService implements Listener {
     while ((x instanceof java.util.concurrent.CompletionException
             || x instanceof java.util.concurrent.ExecutionException)
         && x.getCause() != null) x = x.getCause();
-    if (x instanceof DeploymentEngine.OverlapException o)
+    if (x instanceof IllegalStateException
+        && "incomplete-home-decoration".equals(x.getMessage()))
+      lang.send(p, "gui.decoration-incomplete");
+    else if (x instanceof DeploymentEngine.OverlapException o) {
       lang.send(p, "error.overlap", Map.of("count", o.count()));
+      for (UUID id : o.blockers()) lang.send(p, "deployment.inspect", Map.of("id", id));
+    } else if (x instanceof DeploymentEngine.ActiveDeploymentException e) {
+      lang.send(p, "error.active");
+      for (UUID id : e.ids()) lang.send(p, "deployment.inspect", Map.of("id", id));
+    } else if (x instanceof DeploymentEngine.RecoveryRequiredException e)
+      lang.send(p, "error.recovery-required", Map.of("name", e.decoration(), "id", e.ids().getFirst()));
     else if (x instanceof DeploymentEngine.ConflictException c)
       lang.send(p, "error.conflicts", Map.of("count", c.count(), "id", c.deploymentId()));
-    else
+    else {
+      plugin.getLogger().log(
+          java.util.logging.Level.WARNING,
+          "Decoration GUI operation failed for " + p.getName(),
+          x);
       lang.send(
           p,
           "error.operation",
           Map.of("reason", x.getMessage() == null ? x.getClass().getSimpleName() : x.getMessage()));
+    }
   }
 
   private boolean has(Player player, String permission) {
     if (player.hasPermission(permission) || player.hasPermission("decoswap.admin")) return true;
     lang.send(player, "error.no-permission");
     return false;
+  }
+
+  private boolean reportRecovery(Player player, Decoration decoration) {
+    List<UUID> pending = deployments.recovery().stream()
+        .filter(entry -> entry.deployment().decorationId().equals(decoration.uuid()))
+        .map(es.mrdino.decoswap.transaction.TransactionJournal.Entry::id).toList();
+    if (pending.isEmpty()) return false;
+    lang.send(player, "error.recovery-required", Map.of("name", decoration.id(), "id", pending.getFirst()));
+    return true;
   }
 
   private Map<String, Object> info(Decoration d) {
@@ -558,6 +730,25 @@ public final class GuiService implements Listener {
 
   private ItemStack headLines(String texture, Component name, List<Component> lore) {
     return heads.create(texture, name, lore.toArray(Component[]::new));
+  }
+
+  private ItemStack selectorIcon(Player player) {
+    ItemStack icon = selector.create(player);
+    icon.editMeta(
+        meta -> {
+          meta.displayName(lang.component(player, "gui.selector"));
+          meta.lore(lang.lines(player, "gui.selector-lore"));
+        });
+    return icon;
+  }
+
+  private String decorationTexture(String decorationId) {
+    return groups.all().stream()
+        .filter(group -> group.members().contains(decorationId))
+        .sorted(Comparator.comparing(DecorationGroup::id, String.CASE_INSENSITIVE_ORDER))
+        .map(group -> group.iconTexture() == null ? HEAD_GROUP : group.iconTexture())
+        .findFirst()
+        .orElse(HEAD_DECORATION);
   }
 
   private void navigation(Inventory inventory, Player player, int page, int entryCount) {

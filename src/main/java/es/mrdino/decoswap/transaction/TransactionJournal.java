@@ -49,6 +49,8 @@ public final class TransactionJournal {
     y.set("error", error);
     for (var e : d.spawnedEntities().entrySet())
       y.set("spawned." + e.getKey(), e.getValue().toString());
+    y.set("entity-locations", d.entityLocations().stream()
+        .map(key -> Map.of("x", key.x(), "y", key.y(), "z", key.z())).toList());
     AtomicFiles.write(path(d.id()), y.saveToString().getBytes(StandardCharsets.UTF_8));
   }
 
@@ -77,6 +79,13 @@ public final class TransactionJournal {
             if (spawned != null)
               for (String key : spawned.getKeys(false))
                 d.spawned(Integer.parseInt(key), UUID.fromString(spawned.getString(key)));
+            List<BlockKey> entityLocations = new ArrayList<>();
+            for (Map<?, ?> location : y.getMapList("entity-locations"))
+              entityLocations.add(new BlockKey(d.target().worldId(),
+                  ((Number) location.get("x")).intValue(),
+                  ((Number) location.get("y")).intValue(),
+                  ((Number) location.get("z")).intValue()));
+            d.replaceEntityLocations(entityLocations);
             entries.add(
                 new Entry(
                     id,
@@ -131,6 +140,16 @@ public final class TransactionJournal {
 
   public Path path(UUID id) {
     return root.resolve(id + ".yml");
+  }
+  /** Retained deployments need a durable tombstone when an owning plugin was disabled. */
+  public void markRetained(UUID id) {
+    try { AtomicFiles.write(root.resolve("retained").resolve(id.toString()), new byte[]{1}); }
+    catch (IOException failure) { throw new IllegalStateException("Could not record retained deployment " + id, failure); }
+  }
+  public boolean retained(UUID id) { return Files.exists(root.resolve("retained").resolve(id.toString())); }
+  public void clearRetained(UUID id) {
+    try { Files.deleteIfExists(root.resolve("retained").resolve(id.toString())); }
+    catch (IOException failure) { throw new IllegalStateException("Could not clear retained deployment " + id, failure); }
   }
 
   public record Entry(

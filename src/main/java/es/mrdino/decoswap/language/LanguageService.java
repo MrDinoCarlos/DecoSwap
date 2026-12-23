@@ -6,6 +6,7 @@ import java.io.File;
 import java.io.IOException;
 import java.util.*;
 import net.kyori.adventure.text.Component;
+import net.kyori.adventure.text.event.ClickEvent;
 import net.kyori.adventure.text.minimessage.MiniMessage;
 import net.kyori.adventure.text.minimessage.tag.resolver.Placeholder;
 import net.kyori.adventure.text.minimessage.tag.resolver.TagResolver;
@@ -93,14 +94,7 @@ public final class LanguageService {
   public Component raw(String locale, String key, Map<String, ?> values) {
     YamlConfiguration y = bundles.getOrDefault(locale, bundles.get("en_US"));
     String value = y.getString(key, key);
-    List<TagResolver> tags = new ArrayList<>();
-    values.forEach(
-        (k, v) ->
-            tags.add(
-                v instanceof Component c
-                    ? Placeholder.component(k, c)
-                    : Placeholder.unparsed(k, String.valueOf(v))));
-    return mini.deserialize(value, TagResolver.resolver(tags));
+    return mini.deserialize(value, resolver(values));
   }
 
   public void set(Player player, String locale) {
@@ -137,6 +131,10 @@ public final class LanguageService {
             tags.add(
                 v instanceof Component c
                     ? Placeholder.component(k, c)
+                    : v instanceof UUID id
+                        ? Placeholder.component(k, Component.text(id.toString())
+                            .clickEvent(ClickEvent.copyToClipboard(id.toString()))
+                            .insertion(id.toString()))
                     : Placeholder.unparsed(k, String.valueOf(v))));
     return TagResolver.resolver(tags);
   }

@@ -1,11 +1,13 @@
 package es.mrdino.decoswap.decoration;
 
+import es.mrdino.decoswap.api.event.DecorationRestoreEvent;
 import es.mrdino.decoswap.deployment.DeploymentEngine;
 import es.mrdino.decoswap.language.LanguageService;
 import es.mrdino.decoswap.selection.PlayerSelection;
 import es.mrdino.decoswap.selection.SelectionManager;
 import es.mrdino.decoswap.storage.DecorationRepository;
 import es.mrdino.decoswap.util.BlockKey;
+import es.mrdino.decoswap.util.DecorationEntities;
 import java.util.*;
 import org.bukkit.*;
 import org.bukkit.entity.Entity;
@@ -77,6 +79,8 @@ public final class ChangeMonitor implements Listener {
 
   @EventHandler(priority = EventPriority.MONITOR, ignoreCancelled = true)
   public void entityTeleport(EntityTeleportEvent event) {
+    if (!DecorationEntities.isCapturable(event.getEntity())) return;
+    deployments.trackEntityLocation(event.getEntity(), event.getTo());
     mark(event.getEntity());
   }
 
@@ -100,20 +104,36 @@ public final class ChangeMonitor implements Listener {
     mark(event.getBlock().getLocation());
   }
 
+  @EventHandler
+  public void decorationRestored(DecorationRestoreEvent event) {
+    Decoration decoration =
+        decorations.findByUuid(event.deployment().decorationId()).orElse(null);
+    if (decoration != null && !deployments.isVisibleAtHome(decoration)) clearReport(decoration);
+  }
+
   private void mark(Location location) {
     if (location == null || location.getWorld() == null) return;
     for (Decoration d : decorations.all())
-      if (!deployments.isBusy(d.uuid()) && contains(d, location)) pending.put(d.uuid(), System.currentTimeMillis());
+      if (!deployments.isBusy(d.uuid())
+          && contains(d, location)
+          && deployments.isVisibleAtHome(d)) pending.put(d.uuid(), System.currentTimeMillis());
   }
 
   private void mark(Entity entity) {
-    if (entity instanceof Player || entity.getPersistentDataContainer().has(es.mrdino.decoswap.DecoSwapPlugin.VISUAL_KEY)) return;
+    if (!DecorationEntities.isCapturable(entity)) return;
     mark(entity.getLocation());
   }
 
   private boolean contains(Decoration d, Location location) {
     Anchor anchor = d.homeAnchor();
     if (!anchor.worldId().equals(location.getWorld().getUID())) return false;
+    Bounds bounds = d.bounds();
+    if (bounds != null) {
+      double x = location.getX() - anchor.x(), y = location.getY() - anchor.y(), z = location.getZ() - anchor.z();
+      if (x < bounds.minX() - 1.5 || x > bounds.maxX() + 1.5
+          || y < bounds.minY() - 2.5 || y > bounds.maxY() + 2.5
+          || z < bounds.minZ() - 1.5 || z > bounds.maxZ() + 1.5) return false;
+    }
     for (BlockRecord block : d.blocks())
       if ((int) Math.floor(anchor.x()) + block.x() == location.getBlockX()
           && (int) Math.floor(anchor.y()) + block.y() == location.getBlockY()
@@ -132,6 +152,10 @@ public final class ChangeMonitor implements Listener {
     for (UUID id : ids) {
       Decoration d = decorations.findByUuid(id).orElse(null);
       if (d == null || deployments.isBusy(id)) continue;
+      if (!deployments.isVisibleAtHome(d)) {
+        clearReport(d);
+        continue;
+      }
       for (Player admin : Bukkit.getOnlinePlayers()) {
         if (!admin.hasPermission("decoswap.decoration.changes")
             && !admin.hasPermission("decoswap.admin")) continue;
@@ -215,5 +239,13 @@ public final class ChangeMonitor implements Listener {
             + report.missingEntities()
             + "|"
             + report.additionalEntities();
+  }
+
+  private void clearReport(Decoration decoration) {
+    pending.remove(decoration.uuid());
+    String suffix = ":" + decoration.uuid();
+    lastReports.keySet().removeIf(key -> key.endsWith(suffix));
+    for (Player player : Bukkit.getOnlinePlayers())
+      selections.clearChanges(player, decoration.id());
   }
 }

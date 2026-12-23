@@ -71,6 +71,10 @@ public final class VisualService {
   }
 
   public void showChanges(Player owner, DecorationChanges report) {
+    if (report == null || report.isEmpty()) {
+      clearChanges(owner);
+      return;
+    }
     changes.put(owner.getUniqueId(), report);
     rebuild(owner, selections.get(owner));
   }
@@ -79,62 +83,51 @@ public final class VisualService {
     if (changes.remove(owner.getUniqueId()) != null) rebuild(owner, selections.get(owner));
   }
 
+  public void clearChanges(Player owner, String decorationId) {
+    DecorationChanges report = changes.get(owner.getUniqueId());
+    if (report != null && Objects.equals(report.decorationId(), decorationId)) clearChanges(owner);
+  }
+
   public void rebuild(Player owner, PlayerSelection selection) {
     remove(permanent.remove(owner.getUniqueId()));
     if (!config.visuals()) return;
     List<Entity> list = new ArrayList<>();
     World world = owner.getWorld();
+    BoundingBox region = regionBounds(selection, world);
     List<BlockKey> sameWorld =
-        selection.blocks().stream().filter(k -> k.worldId().equals(world.getUID())).toList();
-    if (sameWorld.size() <= config.blockOutlineLimit()) {
-      for (BlockKey key : sameWorld)
-        box(
-            owner,
-            world,
-            new BoundingBox(key.x(), key.y(), key.z(), key.x() + 1, key.y() + 1, key.z() + 1),
-            config.lineMaterial(),
-            list);
-    } else if (!sameWorld.isEmpty())
-      box(owner, world, bounds(sameWorld), config.lineMaterial(), list);
+        selection.blocks().stream()
+            .filter(k -> k.worldId().equals(world.getUID()))
+            .filter(
+                k ->
+                    region == null
+                        || !region.contains(k.x() + .5, k.y() + .5, k.z() + .5))
+            .toList();
+    blockOutlines(owner, world, sameWorld, config.lineMaterial(), list);
     int shown = 0;
     for (UUID id : selection.entities()) {
-      if (shown++ >= config.entityOutlineLimit()) break;
       Entity entity = Bukkit.getEntity(id);
-      if (entity != null && entity.getWorld() == world)
-        box(owner, world, entity.getBoundingBox(), config.entityLineMaterial(), list);
+      if (entity == null || entity.getWorld() != world) continue;
+      Location location = entity.getLocation();
+      if (region != null && region.contains(location.getX(), location.getY(), location.getZ()))
+        continue;
+      if (shown++ >= config.entityOutlineLimit()) break;
+      box(owner, world, selections.selectionBounds(entity), config.entityLineMaterial(), list);
     }
-    if (selection.mode() == SelectionMode.REGION
-        && selection.pos1() != null
-        && selection.pos2() != null
-        && selection.pos1().getWorld() == world) {
-      Location a = selection.pos1(), b = selection.pos2();
-      box(
-          owner,
-          world,
-          new BoundingBox(
-              Math.min(a.getBlockX(), b.getBlockX()),
-              Math.min(a.getBlockY(), b.getBlockY()),
-              Math.min(a.getBlockZ(), b.getBlockZ()),
-              Math.max(a.getBlockX(), b.getBlockX()) + 1,
-              Math.max(a.getBlockY(), b.getBlockY()) + 1,
-              Math.max(a.getBlockZ(), b.getBlockZ()) + 1),
-          config.lineMaterial(),
-          list);
-    }
+    if (region != null) box(owner, world, region, config.lineMaterial(), list);
     if (selection.mode() == SelectionMode.ANCHOR
         && selection.anchor() != null
         && selection.anchor().worldId().equals(world.getUID()))
       anchor(owner, selection.anchor(), list);
     DecorationChanges report = changes.get(owner.getUniqueId());
     if (report != null) {
-      for (BlockKey key : report.changedBlocks())
-        if (key.worldId().equals(world.getUID()))
-          box(
-              owner,
-              world,
-              new BoundingBox(key.x(), key.y(), key.z(), key.x() + 1, key.y() + 1, key.z() + 1),
-              config.changedLineMaterial(),
-              list);
+      blockOutlines(
+          owner,
+          world,
+          report.changedBlocks().stream()
+              .filter(key -> key.worldId().equals(world.getUID()))
+              .toList(),
+          config.changedLineMaterial(),
+          list);
       for (BlockKey key : report.changedEntityLocations())
         if (key.worldId().equals(world.getUID()))
           box(
@@ -152,10 +145,23 @@ public final class VisualService {
       for (UUID id : report.changedEntities()) {
         Entity entity = Bukkit.getEntity(id);
         if (entity != null && entity.getWorld() == world)
-          box(owner, world, entity.getBoundingBox(), config.changedLineMaterial(), list);
+          box(owner, world, selections.selectionBounds(entity), config.changedLineMaterial(), list);
       }
     }
     permanent.put(owner.getUniqueId(), list);
+  }
+
+  private BoundingBox regionBounds(PlayerSelection selection, World world) {
+    if (selection.mode() != SelectionMode.REGION || !selection.hasPendingRegion()) return null;
+    Location a = selection.pos1(), b = selection.pos2();
+    if (a == null || b == null || a.getWorld() != world || b.getWorld() != world) return null;
+    return new BoundingBox(
+        Math.min(a.getBlockX(), b.getBlockX()),
+        Math.min(a.getBlockY(), b.getBlockY()),
+        Math.min(a.getBlockZ(), b.getBlockZ()),
+        Math.max(a.getBlockX(), b.getBlockX()) + 1,
+        Math.max(a.getBlockY(), b.getBlockY()) + 1,
+        Math.max(a.getBlockZ(), b.getBlockZ()) + 1);
   }
 
   private void tickTargets() {
@@ -170,35 +176,12 @@ public final class VisualService {
         continue;
       }
       var block = player.rayTraceBlocks(8);
-      var entities =
-          player
-              .getWorld()
-              .rayTraceEntities(
-                  player.getEyeLocation(),
-                  player.getEyeLocation().getDirection(),
-                  8,
-                  e ->
-                      !(e instanceof Player)
-                          && !e.getPersistentDataContainer().has(DecoSwapPlugin.VISUAL_KEY));
-      double
-          bd =
-              block == null
-                  ? Double.MAX_VALUE
-                  : block.getHitPosition().distance(player.getEyeLocation().toVector()),
-          ed =
-              entities == null
-                  ? Double.MAX_VALUE
-                  : entities.getHitPosition().distance(player.getEyeLocation().toVector());
+      Entity targetedEntity = selections.findTargetEntity(player, 8);
       String key;
       BoundingBox box;
-      if (ed < bd) {
-        Entity e = entities.getHitEntity();
-        if (e == null) {
-          clearTarget(player);
-          continue;
-        }
-        key = "e:" + e.getUniqueId();
-        box = e.getBoundingBox();
+      if (targetedEntity != null) {
+        key = "e:" + targetedEntity.getUniqueId();
+        box = selections.selectionBounds(targetedEntity);
       } else if (block != null && block.getHitBlock() != null) {
         var b = block.getHitBlock();
         key = "b:" + b.getX() + ":" + b.getY() + ":" + b.getZ();
@@ -223,22 +206,31 @@ public final class VisualService {
     targetKeys.remove(p.getUniqueId());
   }
 
-  private BoundingBox bounds(List<BlockKey> keys) {
-    int minX = Integer.MAX_VALUE,
-        minY = Integer.MAX_VALUE,
-        minZ = Integer.MAX_VALUE,
-        maxX = Integer.MIN_VALUE,
-        maxY = Integer.MIN_VALUE,
-        maxZ = Integer.MIN_VALUE;
-    for (BlockKey k : keys) {
-      minX = Math.min(minX, k.x());
-      minY = Math.min(minY, k.y());
-      minZ = Math.min(minZ, k.z());
-      maxX = Math.max(maxX, k.x() + 1);
-      maxY = Math.max(maxY, k.y() + 1);
-      maxZ = Math.max(maxZ, k.z() + 1);
-    }
-    return new BoundingBox(minX, minY, minZ, maxX, maxY, maxZ);
+  private void blockOutlines(
+      Player owner, World world, Collection<BlockKey> keys, Material material, List<Entity> out) {
+    BlockOutlineMesher.mesh(keys).stream()
+        .sorted(
+            Comparator.comparingDouble(
+                cuboid ->
+                    cuboid.distanceSquared(
+                        owner.getLocation().getX(),
+                        owner.getLocation().getY(),
+                        owner.getLocation().getZ())))
+        .limit(Math.max(1, config.blockOutlineLimit()))
+        .forEach(
+            cuboid ->
+                box(
+                    owner,
+                    world,
+                    new BoundingBox(
+                        cuboid.minX(),
+                        cuboid.minY(),
+                        cuboid.minZ(),
+                        cuboid.maxX(),
+                        cuboid.maxY(),
+                        cuboid.maxZ()),
+                    material,
+                    out));
   }
 
   private void box(Player owner, World world, BoundingBox b, Material material, List<Entity> out) {

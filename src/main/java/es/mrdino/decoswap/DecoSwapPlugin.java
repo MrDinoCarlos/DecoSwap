@@ -58,18 +58,20 @@ public final class DecoSwapPlugin extends JavaPlugin {
   @Override
   public void onEnable() {
     getLogger().info("Enabling DecoSwap v" + getPluginMeta().getVersion());
+    ServerCapabilities capabilities = new BaselineCapabilities();
+    getLogger().info("Server: " + Bukkit.getName() + " " + Bukkit.getMinecraftVersion());
+    if (!capabilities.supportedVersion()) {
+      getLogger().severe("This export targets " + capabilities.adapterName()
+          + "; the server is " + capabilities.minecraftVersion()
+          + ". Install the matching DecoSwap export for this Paper family.");
+      getServer().getPluginManager().disablePlugin(this);
+      return;
+    }
     saveDefaultConfig();
     updateConfigResource();
     saveIfMissing("groups.yml");
     settings = PluginConfig.load(this);
     languages = new LanguageService(this, settings);
-    ServerCapabilities capabilities = new BaselineCapabilities();
-    getLogger().info("Server: " + Bukkit.getName() + " " + Bukkit.getMinecraftVersion());
-    if (!capabilities.supportedVersion())
-      getLogger()
-          .warning(
-              "This server version is outside DecoSwap's tested compatibility range (1.21.4 through"
-                  + " 26.3). The baseline adapter will be used where APIs remain compatible.");
     decorations = new DecorationRepository(this, settings);
     decorations.load();
     groups = new GroupRepository(this);
@@ -80,7 +82,7 @@ public final class DecoSwapPlugin extends JavaPlugin {
     TransactionJournal journal = new TransactionJournal(this, snapshots);
     deployments =
         new DeploymentEngine(
-            this, settings, languages, blockSerializers, entitySerializers, snapshots, journal);
+            this, settings, languages, blockSerializers, entitySerializers, snapshots, journal, decorations);
     deployments.load();
     selections = new SelectionManager(this, languages, settings);
     selector = new SelectorTool(settings, languages);
@@ -105,7 +107,8 @@ public final class DecoSwapPlugin extends JavaPlugin {
             groups,
             groupService,
             deployments,
-            selections);
+            selections,
+            selector);
     getServer().getPluginManager().registerEvents(gui, this);
     EasyArmorStandsHook easy = new RuntimeEasyArmorStandsHook(settings.easyArmorStands());
     if (easy.enabled()) getLogger().info("EasyArmorStands integration enabled.");
@@ -166,6 +169,17 @@ public final class DecoSwapPlugin extends JavaPlugin {
 
   public PluginConfig settings() {
     return settings;
+  }
+  /** Optional renderer integrations rebind their regenerated entities in the durable journal. */
+  public boolean syncExternalDeployment(java.util.UUID id, java.util.Set<Integer> managedIds) {
+    return deployments != null && deployments.syncExternalDeployment(id, managedIds);
+  }
+  public boolean hasExternalDeployment(java.util.UUID id) {
+    return deployments != null && (deployments.active().stream().anyMatch(d -> d.id().equals(id))
+        || deployments.recovery().stream().anyMatch(e -> e.id().equals(id)));
+  }
+  public String externalDeploymentState(java.util.UUID id) {
+    return deployments == null ? "LIVE" : deployments.externalDeploymentState(id);
   }
 
   private void saveIfMissing(String resource) {

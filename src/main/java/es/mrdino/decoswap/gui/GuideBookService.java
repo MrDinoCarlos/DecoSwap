@@ -30,7 +30,7 @@ public final class GuideBookService {
           List<Component> pages = new ArrayList<>();
           Map<String, Object> values =
               Map.of("version", plugin.getPluginMeta().getVersion());
-          for (int page = 1; page <= 9; page++)
+          for (int page = 1; page <= 10; page++)
             pages.add(lang.component(player, "guide.page." + page, values));
           written.addPages(pages.toArray(Component[]::new));
         });

@@ -27,13 +27,15 @@ class ArmorStandEntitySerializer extends GenericEntitySerializer {
     pose(p, "rightArm", a.getRightArmPose());
     pose(p, "leftLeg", a.getLeftLegPose());
     pose(p, "rightLeg", a.getRightLegPose());
-    LivingEntitySerializer.captureEquipment(a.getEquipment(), items, p);
-    for (EquipmentSlot slot : EquipmentSlot.values())
+    LivingEntitySerializer.captureEquipment(a, items, p);
+    for (EquipmentSlot slot : EquipmentSlot.values()) {
+      if (!a.canUseEquipmentSlot(slot)) continue;
       for (ArmorStand.LockType lock : ArmorStand.LockType.values())
         try {
           p.put("lock." + slot + "." + lock, Boolean.toString(a.hasEquipmentLock(slot, lock)));
         } catch (IllegalArgumentException ignored) {
         }
+    }
   }
 
   @Override
@@ -51,13 +53,15 @@ class ArmorStandEntitySerializer extends GenericEntitySerializer {
     a.setRightArmPose(pose(p, "rightArm"));
     a.setLeftLegPose(pose(p, "leftLeg"));
     a.setRightLegPose(pose(p, "rightLeg"));
-    LivingEntitySerializer.applyEquipment(a.getEquipment(), items, p);
-    for (EquipmentSlot slot : EquipmentSlot.values())
+    LivingEntitySerializer.applyEquipment(a, items, p);
+    for (EquipmentSlot slot : EquipmentSlot.values()) {
+      if (!a.canUseEquipmentSlot(slot)) continue;
       for (ArmorStand.LockType lock : ArmorStand.LockType.values())
         try {
           if (bool(p, "lock." + slot + "." + lock, false)) a.addEquipmentLock(slot, lock);
         } catch (IllegalArgumentException ignored) {
         }
+    }
   }
 
   private void pose(Map<String, String> p, String key, EulerAngle e) {

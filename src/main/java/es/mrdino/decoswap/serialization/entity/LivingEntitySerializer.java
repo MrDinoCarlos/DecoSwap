@@ -1,6 +1,6 @@
 package es.mrdino.decoswap.serialization.entity;
 
-import java.util.Map;
+import java.util.*;
 import org.bukkit.Bukkit;
 import org.bukkit.NamespacedKey;
 import org.bukkit.Registry;
@@ -9,6 +9,8 @@ import org.bukkit.entity.*;
 import org.bukkit.inventory.EntityEquipment;
 import org.bukkit.inventory.EquipmentSlot;
 import org.bukkit.inventory.ItemStack;
+import org.bukkit.potion.PotionEffect;
+import org.bukkit.potion.PotionEffectType;
 
 class LivingEntitySerializer extends GenericEntitySerializer {
   @Override
@@ -27,6 +29,21 @@ class LivingEntitySerializer extends GenericEntitySerializer {
     p.put("removeWhenFar", Boolean.toString(e.getRemoveWhenFarAway()));
     p.put("health", Double.toString(e.getHealth()));
     p.put("pose", e.getPose().name());
+    List<PotionEffect> effects =
+        e.getActivePotionEffects().stream()
+            .sorted(Comparator.comparing(effect -> effect.getType().getKey().toString()))
+            .toList();
+    p.put("effects.count", Integer.toString(effects.size()));
+    for (int index = 0; index < effects.size(); index++) {
+      PotionEffect effect = effects.get(index);
+      String prefix = "effect." + index + ".";
+      p.put(prefix + "type", effect.getType().getKey().toString());
+      p.put(prefix + "duration", Integer.toString(effect.getDuration()));
+      p.put(prefix + "amplifier", Integer.toString(effect.getAmplifier()));
+      p.put(prefix + "ambient", Boolean.toString(effect.isAmbient()));
+      p.put(prefix + "particles", Boolean.toString(effect.hasParticles()));
+      p.put(prefix + "icon", Boolean.toString(effect.hasIcon()));
+    }
     for (Attribute attribute : Registry.ATTRIBUTE) {
       var instance = e.getAttribute(attribute);
       if (instance != null)
@@ -34,7 +51,7 @@ class LivingEntitySerializer extends GenericEntitySerializer {
             "attribute." + Registry.ATTRIBUTE.getKeyOrThrow(attribute),
             Double.toString(instance.getBaseValue()));
     }
-    captureEquipment(e.getEquipment(), items, p);
+    captureEquipment(e, items, p);
     if (e instanceof Ageable a) {
       p.put("age", Integer.toString(a.getAge()));
       p.put("ageLock", Boolean.toString(a.getAgeLock()));
@@ -61,6 +78,22 @@ class LivingEntitySerializer extends GenericEntitySerializer {
     e.setCollidable(bool(p, "collidable", true));
     e.setCanPickupItems(bool(p, "canPickup", false));
     e.setRemoveWhenFarAway(bool(p, "removeWhenFar", false));
+    e.clearActivePotionEffects();
+    int effectCount = integer(p, "effects.count", 0);
+    for (int index = 0; index < effectCount; index++) {
+      String prefix = "effect." + index + ".";
+      NamespacedKey key = NamespacedKey.fromString(p.get(prefix + "type"));
+      PotionEffectType type = key == null ? null : Registry.MOB_EFFECT.get(key);
+      if (type != null)
+        e.addPotionEffect(
+            new PotionEffect(
+                type,
+                integer(p, prefix + "duration", 0),
+                integer(p, prefix + "amplifier", 0),
+                bool(p, prefix + "ambient", false),
+                bool(p, prefix + "particles", true),
+                bool(p, prefix + "icon", true)));
+    }
     p.forEach(
         (key, value) -> {
           if (key.startsWith("attribute.")) {
@@ -84,7 +117,7 @@ class LivingEntitySerializer extends GenericEntitySerializer {
               Math.min(max, Double.parseDouble(p.getOrDefault("health", Double.toString(max))))));
     } catch (Exception ignored) {
     }
-    applyEquipment(e.getEquipment(), items, p);
+    applyEquipment(e, items, p);
     if (e instanceof Ageable a) {
       a.setAge(integer(p, "age", 0));
       a.setAgeLock(bool(p, "ageLock", false));
@@ -115,26 +148,32 @@ class LivingEntitySerializer extends GenericEntitySerializer {
   }
 
   static void captureEquipment(
-      EntityEquipment eq, Map<String, byte[]> items, Map<String, String> p) {
+      LivingEntity entity, Map<String, byte[]> items, Map<String, String> p) {
+    EntityEquipment eq = entity.getEquipment();
     if (eq == null) return;
     for (EquipmentSlot slot : EquipmentSlot.values()) {
+      if (!entity.canUseEquipmentSlot(slot)) continue;
       try {
         ItemStack item = eq.getItem(slot);
         if (item != null && !item.isEmpty())
           items.put("equipment." + slot.name(), item.serializeAsBytes());
-        p.put("drop." + slot.name(), Float.toString(eq.getDropChance(slot)));
+        // Non-Mob equipment always drops; its drop chance cannot be changed through the API.
+        p.put("drop." + slot.name(), Float.toString(entity instanceof Mob ? eq.getDropChance(slot) : 1));
       } catch (IllegalArgumentException ignored) {
       }
     }
   }
 
-  static void applyEquipment(EntityEquipment eq, Map<String, byte[]> items, Map<String, String> p) {
+  static void applyEquipment(
+      LivingEntity entity, Map<String, byte[]> items, Map<String, String> p) {
+    EntityEquipment eq = entity.getEquipment();
     if (eq == null) return;
     for (EquipmentSlot slot : EquipmentSlot.values()) {
+      if (!entity.canUseEquipmentSlot(slot)) continue;
       try {
         byte[] data = items.get("equipment." + slot.name());
         if (data != null) eq.setItem(slot, ItemStack.deserializeBytes(data), true);
-        eq.setDropChance(slot, decimal(p, "drop." + slot.name(), 0));
+        if (entity instanceof Mob) eq.setDropChance(slot, decimal(p, "drop." + slot.name(), 0));
       } catch (IllegalArgumentException ignored) {
       }
     }

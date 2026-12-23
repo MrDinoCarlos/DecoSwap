@@ -1,13 +1,12 @@
 package es.mrdino.decoswap.listener;
 
-import es.mrdino.decoswap.DecoSwapPlugin;
 import es.mrdino.decoswap.config.PluginConfig;
 import es.mrdino.decoswap.decoration.Anchor;
 import es.mrdino.decoswap.language.LanguageService;
 import es.mrdino.decoswap.selection.*;
 import es.mrdino.decoswap.util.BlockKey;
 import es.mrdino.decoswap.visual.VisualService;
-import java.util.Map;
+import java.util.*;
 import org.bukkit.*;
 import org.bukkit.entity.*;
 import org.bukkit.event.*;
@@ -23,6 +22,7 @@ public final class SelectionListener implements Listener {
   private final SelectorTool tool;
   private final VisualService visuals;
   private final LanguageService lang;
+  private final Map<UUID, ToggleStamp> recentToggles = new HashMap<>();
 
   public SelectionListener(
       JavaPlugin plugin,
@@ -50,7 +50,17 @@ public final class SelectionListener implements Listener {
     Player p = event.getPlayer();
     PlayerSelection s = selections.get(p);
     if (!p.hasPermission("decoswap.select")) return;
-    if (s.mode() == SelectionMode.OBJECT && event.getClickedBlock() != null) {
+    if (selections.isScanning(p)) {
+      lang.send(p, "error.busy");
+      return;
+    }
+    if (s.mode() == SelectionMode.OBJECT) {
+      Entity target = selections.findTargetEntity(p, 8);
+      if (target != null) {
+        toggleEntity(p, target);
+        return;
+      }
+      if (event.getClickedBlock() == null) return;
       BlockKey key = BlockKey.of(event.getClickedBlock().getLocation());
       if (!s.blocks().contains(key) && s.blocks().size() >= config.maxBlocks()) {
         lang.send(p, "error.limit", Map.of("limit", config.maxBlocks()));
@@ -102,12 +112,33 @@ public final class SelectionListener implements Listener {
     toggleEntity(p, event.getEntity());
   }
 
+  @EventHandler(priority = EventPriority.HIGHEST, ignoreCancelled = false)
+  public void armSwing(PlayerAnimationEvent event) {
+    Player p = event.getPlayer();
+    if (event.getAnimationType() != PlayerAnimationType.ARM_SWING
+        || !tool.isSelector(p.getInventory().getItemInMainHand())
+        || !p.hasPermission("decoswap.select")
+        || selections.get(p).mode() != SelectionMode.OBJECT) return;
+    Entity target = selections.findTargetEntity(p, 8);
+    if (target == null) return;
+    event.setCancelled(true);
+    toggleEntity(p, target);
+  }
+
   private void toggleEntity(Player p, Entity entity) {
     PlayerSelection s = selections.get(p);
-    if (s.mode() != SelectionMode.OBJECT
-        || entity instanceof Player
-        || entity.getPersistentDataContainer().has(DecoSwapPlugin.VISUAL_KEY)
-        || (!config.captureNonPersistent() && !entity.isPersistent())) return;
+    if (!p.hasPermission("decoswap.select")) return;
+    if (selections.isScanning(p)) {
+      lang.send(p, "error.busy");
+      return;
+    }
+    if (s.mode() != SelectionMode.OBJECT || !selections.isSelectableEntity(entity)) return;
+    long now = System.nanoTime();
+    ToggleStamp previous = recentToggles.get(p.getUniqueId());
+    if (previous != null
+        && previous.entityId().equals(entity.getUniqueId())
+        && now - previous.timeNanos() < 100_000_000L) return;
+    recentToggles.put(p.getUniqueId(), new ToggleStamp(entity.getUniqueId(), now));
     if (!s.entities().contains(entity.getUniqueId())
         && s.entities().size() >= config.maxEntities()) {
       lang.send(p, "error.limit", Map.of("limit", config.maxEntities()));
@@ -123,14 +154,13 @@ public final class SelectionListener implements Listener {
     Player p = event.getPlayer();
     if (!p.isSneaking() || !tool.isSelector(p.getInventory().getItemInMainHand())) return;
     event.setCancelled(true);
-    PlayerSelection s = selections.get(p);
-    s.mode(s.mode().next());
-    lang.send(p, "mode.changed", Map.of("mode", s.mode().name()));
-    selections.changed(p);
+    if (!p.hasPermission("decoswap.select")) return;
+    selections.changeMode(p, selections.get(p).mode().next());
   }
 
   @EventHandler
   public void quit(PlayerQuitEvent e) {
+    recentToggles.remove(e.getPlayer().getUniqueId());
     selections.remove(e.getPlayer());
   }
 
@@ -174,4 +204,6 @@ public final class SelectionListener implements Listener {
   private String fmt(double v) {
     return String.format(java.util.Locale.ROOT, "%.2f", v);
   }
+
+  private record ToggleStamp(UUID entityId, long timeNanos) {}
 }

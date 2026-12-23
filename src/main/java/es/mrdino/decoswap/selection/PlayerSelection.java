@@ -12,6 +12,8 @@ public final class PlayerSelection {
   private SelectionMode mode = SelectionMode.OBJECT;
   private Location pos1, pos2;
   private Anchor anchor;
+  private long regionRevision;
+  private long importedRegionRevision = -1;
 
   public Set<BlockKey> blocks() {
     return Collections.unmodifiableSet(blocks);
@@ -35,6 +37,23 @@ public final class PlayerSelection {
 
   public Location pos2() {
     return pos2 == null ? null : pos2.clone();
+  }
+
+  public boolean hasCompleteRegion() {
+    return pos1 != null && pos2 != null && pos1.getWorld() != null
+        && pos1.getWorld() == pos2.getWorld();
+  }
+
+  public boolean hasPendingRegion() {
+    return hasCompleteRegion() && regionRevision != importedRegionRevision;
+  }
+
+  long regionRevision() {
+    return regionRevision;
+  }
+
+  void regionImported(long revision) {
+    importedRegionRevision = revision;
   }
 
   public Anchor anchor() {
@@ -73,11 +92,40 @@ public final class PlayerSelection {
     remember();
   }
 
+  public void replace(
+      Collection<BlockKey> newBlocks, Collection<UUID> newEntities, Anchor newAnchor) {
+    remember();
+    blocks.clear();
+    blocks.addAll(newBlocks);
+    entities.clear();
+    entities.addAll(newEntities);
+    pos1 = null;
+    pos2 = null;
+    regionRevision++;
+    anchor = newAnchor;
+    mode = SelectionMode.OBJECT;
+  }
+
   public void clear() {
     remember();
     blocks.clear();
     entities.clear();
+    pos1 = null;
+    pos2 = null;
+    regionRevision++;
     anchor = null;
+  }
+
+  /** Leaves selection and edit state with no undo entry that could reselect stale objects. */
+  public void deselect() {
+    blocks.clear();
+    entities.clear();
+    pos1 = null;
+    pos2 = null;
+    regionRevision++;
+    anchor = null;
+    mode = SelectionMode.OBJECT;
+    undo.clear();
   }
 
   public int clearBlocks() {
@@ -118,6 +166,7 @@ public final class PlayerSelection {
   public void position(int index, Location location) {
     if (index == 1) pos1 = location.clone();
     else pos2 = location.clone();
+    regionRevision++;
   }
 
   public void anchor(Anchor anchor) {
@@ -135,13 +184,14 @@ public final class PlayerSelection {
     blocks.addAll(s.blocks);
     entities.clear();
     entities.addAll(s.entities);
+    importedRegionRevision = s.importedRegionRevision;
     return true;
   }
 
   private void remember() {
-    undo.addFirst(new State(Set.copyOf(blocks), Set.copyOf(entities)));
+    undo.addFirst(new State(Set.copyOf(blocks), Set.copyOf(entities), importedRegionRevision));
     while (undo.size() > 20) undo.removeLast();
   }
 
-  private record State(Set<BlockKey> blocks, Set<UUID> entities) {}
+  private record State(Set<BlockKey> blocks, Set<UUID> entities, long importedRegionRevision) {}
 }

@@ -17,6 +17,7 @@ import es.mrdino.decoswap.util.Rotation;
 import java.time.ZoneId;
 import java.time.format.DateTimeFormatter;
 import java.util.*;
+import java.util.concurrent.CompletableFuture;
 import java.util.concurrent.CompletionException;
 import org.bukkit.*;
 import org.bukkit.command.*;
@@ -82,10 +83,13 @@ public final class DecoSwapCommand implements CommandExecutor, TabCompleter {
         case "wand" -> wand(sender);
         case "mode" -> mode(sender, args);
         case "select" -> select(sender, args);
+        case "clear" -> clear(sender);
+        case "deselect" -> deselect(sender);
         case "undo" -> undo(sender);
         case "anchor" -> anchor(sender, args);
         case "save" -> save(sender, args, false, false);
         case "update" -> save(sender, args, false, true);
+        case "edit" -> edit(sender, args);
         case "pack" -> save(sender, args, true, true);
         case "delete" -> {
           usage(args, 2, "/ds delete <name>");
@@ -104,6 +108,7 @@ public final class DecoSwapCommand implements CommandExecutor, TabCompleter {
         case "active" -> active(sender);
         case "status" -> status(sender, args);
         case "recovery" -> recovery(sender, args);
+        case "inspect" -> inspect(sender, args);
         case "language" -> language(sender, args);
         case "gui" -> {
           Player p = player(sender);
@@ -146,9 +151,7 @@ public final class DecoSwapCommand implements CommandExecutor, TabCompleter {
     usage(a, 2, "/ds mode <object|region|anchor>");
     try {
       SelectionMode mode = SelectionMode.valueOf(a[1].toUpperCase(Locale.ROOT));
-      selections.get(p).mode(mode);
-      lang.send(p, "mode.changed", Map.of("mode", mode.name()));
-      selections.changed(p);
+      selections.changeMode(p, mode);
     } catch (IllegalArgumentException e) {
       throw usage("/ds mode <object|region|anchor>");
     }
@@ -159,6 +162,8 @@ public final class DecoSwapCommand implements CommandExecutor, TabCompleter {
     Player p = player(sender);
     PlayerSelection s = selections.get(p);
     String sub = a.length > 1 ? a[1].toLowerCase(Locale.ROOT) : "info";
+    if (selections.isScanning(p) && !Set.of("info", "cancel", "clear").contains(sub))
+      throw problem("error.busy");
     switch (sub) {
       case "info" ->
           lang.send(
@@ -166,9 +171,7 @@ public final class DecoSwapCommand implements CommandExecutor, TabCompleter {
               "selection.info",
               Map.of("blocks", s.blocks().size(), "entities", s.entities().size()));
       case "clear" -> {
-        s.clear();
-        selections.changed(p);
-        lang.send(p, "selection.clear");
+        clearSelection(p);
       }
       case "blocks" -> {
         int n = s.clearEntities();
@@ -255,6 +258,25 @@ public final class DecoSwapCommand implements CommandExecutor, TabCompleter {
     }
   }
 
+  private void clear(CommandSender sender) {
+    require(sender, "decoswap.select");
+    clearSelection(player(sender));
+  }
+
+  private void deselect(CommandSender sender) {
+    require(sender, "decoswap.select");
+    Player player = player(sender);
+    selections.deselect(player);
+    lang.send(player, "selection.deselected");
+  }
+
+  private void clearSelection(Player player) {
+    selections.cancelRegion(player);
+    selections.get(player).clear();
+    selections.changed(player);
+    lang.send(player, "selection.clear");
+  }
+
   private void invert(Player p, PlayerSelection s) {
     Location a = s.pos1(), b = s.pos2();
     if (a == null || b == null || a.getWorld() != b.getWorld())
@@ -286,6 +308,7 @@ public final class DecoSwapCommand implements CommandExecutor, TabCompleter {
   private void undo(CommandSender sender) {
     require(sender, "decoswap.select");
     Player p = player(sender);
+    if (selections.isScanning(p)) throw problem("error.busy");
     boolean ok = selections.get(p).undo();
     if (ok) selections.changed(p);
     lang.send(p, ok ? "selection.undo" : "selection.undo-empty");
@@ -331,14 +354,14 @@ public final class DecoSwapCommand implements CommandExecutor, TabCompleter {
   }
 
   private void decoration(CommandSender sender, String[] a) throws Exception {
-    usage(a, 2, "/ds decoration <create|save|update|delete|info|list|pack|deploy|restore>");
+    usage(a, 2, "/ds decoration <create|save|update|edit|delete|info|list|pack|deploy|restore>");
     String sub = a[1].toLowerCase(Locale.ROOT);
     if (sub.equals("list")) {
       listDecorations(sender);
       return;
     }
     usage(a, 3, "/ds decoration " + sub + " <name>");
-    String[] alias = new String[a.length - 1];
+    String[] alias = new String[a.length - 2];
     alias[0] = a[2];
     if (a.length > 3) System.arraycopy(a, 3, alias, 1, a.length - 3);
     switch (sub) {
@@ -348,20 +371,63 @@ public final class DecoSwapCommand implements CommandExecutor, TabCompleter {
       }
       case "save" -> save(sender, prepend("save", alias), false, false);
       case "update" -> save(sender, prepend("save", alias), false, true);
+      case "edit" -> edit(sender, prepend("edit", alias));
       case "pack" -> save(sender, prepend("pack", alias), true, true);
       case "deploy" -> deploy(sender, prepend("deploy", alias));
       case "restore" -> restore(sender, prepend("restore", alias));
       case "delete" -> delete(sender, a[2]);
       case "info" -> info(sender, a[2]);
       default ->
-          throw usage("/ds decoration <create|save|update|delete|info|list|pack|deploy|restore>");
+          throw usage("/ds decoration <create|save|update|edit|delete|info|list|pack|deploy|restore>");
     }
   }
 
+  private void edit(CommandSender sender, String[] a) {
+    require(sender, "decoswap.decoration.update");
+    require(sender, "decoswap.select");
+    Player player = player(sender);
+    if (selections.isScanning(player)) throw problem("error.busy");
+    usage(a, 2, "/ds edit <name|cancel>");
+    if (a[1].equalsIgnoreCase("cancel")) {
+      if (!selections.cancelEdit(player)) {
+        lang.send(player, "edit.none");
+        return;
+      }
+      selections.get(player).clear();
+      selections.changed(player);
+      lang.send(player, "edit.cancelled");
+      return;
+    }
+    Decoration decoration = find(a[1]);
+    if (deployments.isBusy(decoration.uuid())) throw problem("error.busy");
+    PlayerSelection loaded =
+        decorationService.resolveExistingSelection(decoration, new PlayerSelection());
+    if (loaded.blocks().isEmpty() && loaded.entities().isEmpty())
+      throw problem("error.edit-inactive");
+    PlayerSelection selection = selections.get(player);
+    selection.replace(loaded.blocks(), loaded.entities(), decoration.homeAnchor());
+    selections.beginEdit(player, decoration.id());
+    selections.clearChanges(player, decoration.id());
+    selections.changed(player);
+    lang.send(
+        player,
+        "edit.started",
+        Map.of(
+            "name",
+            decoration.displayName(),
+            "blocks",
+            selection.blocks().size(),
+            "entities",
+            selection.entities().size()));
+  }
+
   private void save(CommandSender sender, String[] a, boolean pack, boolean update) {
+    boolean hideAfterSave = contains(a, "--hide") || contains(a, "hide");
+    boolean removeAfterSave = pack || hideAfterSave;
+    update = update || hideAfterSave;
     require(
         sender,
-        pack
+        removeAfterSave
             ? "decoswap.decoration.pack"
             : update
                 ? "decoswap.decoration.update"
@@ -369,7 +435,65 @@ public final class DecoSwapCommand implements CommandExecutor, TabCompleter {
                     ? "decoswap.decoration.create"
                     : "decoswap.decoration.save");
     Player p = player(sender);
-    usage(a, 2, "/ds " + (pack ? "pack" : "save") + " <name>");
+    usage(a, 2, "/ds " + (removeAfterSave ? "pack" : "save") + " <name> [--hide]");
+    boolean requestedUpdate = update;
+    PlayerSelection selection = selections.get(p);
+    if (selections.isScanning(p)) throw problem("error.busy");
+    if (selection.mode() == SelectionMode.REGION) {
+      if (!selection.hasCompleteRegion())
+        throw problem("error.region-incomplete");
+      if (!selection.hasPendingRegion()) {
+        savePrepared(p, a, removeAfterSave, requestedUpdate);
+        return;
+      }
+      try {
+        selections
+            .importRegion(p, "all")
+            .whenComplete(
+                (result, error) ->
+                    Bukkit.getScheduler()
+                        .runTask(
+                            plugin,
+                            () -> {
+                              if (error != null) {
+                                if (!(unwrap(error)
+                                    instanceof java.util.concurrent.CancellationException))
+                                  handle(p, unwrap(error));
+                                return;
+                              }
+                              lang.send(
+                                  p,
+                                  "selection.region-imported",
+                                  Map.of(
+                                      "blocks", result.blocks(), "entities", result.entities()));
+                              try {
+                                savePrepared(p, a, removeAfterSave, requestedUpdate);
+                              } catch (CommandProblem problem) {
+                                if (!problem.key.isEmpty())
+                                  lang.send(p, problem.key, problem.values);
+                              } catch (Exception saveError) {
+                                handle(p, saveError);
+                              }
+                            }));
+      } catch (IllegalStateException e) {
+        throw problem(e.getMessage().equals("busy") ? "error.busy" : "error.region-incomplete");
+      } catch (IllegalArgumentException e) {
+        String[] bits = e.getMessage().split(":");
+        throw problem(
+            "error.region-too-large",
+            Map.of(
+                "volume",
+                bits.length > 1 ? bits[1] : "?",
+                "limit",
+                plugin.settings().maxRegionVolume()));
+      }
+      return;
+    }
+    savePrepared(p, a, removeAfterSave, requestedUpdate);
+  }
+
+  private void savePrepared(
+      Player p, String[] a, boolean removeAfterSave, boolean update) {
     if (!update
         && !a[0].equalsIgnoreCase("create")
         && decorations.find(a[1]).isPresent()
@@ -377,12 +501,31 @@ public final class DecoSwapCommand implements CommandExecutor, TabCompleter {
     boolean overwrite = update || contains(a, "--overwrite") || contains(a, "--force");
     boolean keep = contains(a, "--keep-world");
     PlayerSelection selection = selections.get(p);
-    Set<BlockKey> packedBlocks = Set.copyOf(selection.blocks());
-    Set<UUID> packedEntities = Set.copyOf(selection.entities());
-    if (selection.blocks().isEmpty() && selection.entities().isEmpty())
+    Decoration existing = decorations.find(a[1]).orElse(null);
+    boolean editing = existing != null && selections.isEditing(p, existing.id());
+    List<Deployment> homeDeployments =
+        existing == null ? List.of() : deployments.homeDeployments(existing);
+    boolean activeHome = existing != null && deployments.isVisibleAtHome(existing);
+    if (activeHome
+        && editing
+        && selection.anchor() != null
+        && !sameAnchor(selection.anchor(), existing.homeAnchor()))
+      throw problem("error.anchor-active");
+    boolean mergeExisting = existing != null && !editing && !activeHome;
+    PlayerSelection effectiveSelection =
+        existing != null && activeHome && !editing
+            ? decorationService.resolveExistingSelection(existing, selection)
+            : selection;
+    Set<BlockKey> packedBlocks = Set.copyOf(effectiveSelection.blocks());
+    Set<UUID> packedEntities = Set.copyOf(effectiveSelection.entities());
+    List<UUID> capturedEntities =
+        effectiveSelection.entities().stream()
+            .filter(id -> DecorationEntities.isCapturable(Bukkit.getEntity(id)))
+            .toList();
+    if (effectiveSelection.blocks().isEmpty() && effectiveSelection.entities().isEmpty())
       throw problem("error.no-selection");
     decorationService
-        .save(p, a[1], selection, overwrite)
+        .save(p, a[1], effectiveSelection, overwrite, mergeExisting)
         .whenComplete(
             (d, error) ->
                 Bukkit.getScheduler()
@@ -396,40 +539,128 @@ public final class DecoSwapCommand implements CommandExecutor, TabCompleter {
                             else handle(p, x);
                             return;
                           }
-                          Bukkit.getPluginManager()
-                              .callEvent(
-                                  pack
-                                      ? new es.mrdino.decoswap.api.event.DecorationPackEvent(d, p)
-                                      : new es.mrdino.decoswap.api.event.DecorationSaveEvent(d, p));
-                          if (pack && !keep) {
-                            decorationService.removeSelected(packedBlocks, packedEntities);
-                            selection.clear();
-                            selections.clearChanges(p);
-                            selections.changed(p);
-                            lang.send(p, "pack.warning");
-                            lang.send(p, "pack.success", Map.of("name", d.displayName()));
-                          } else selections.clearChanges(p);
-                          if (!(pack && !keep))
-                            lang.send(
-                                p,
-                                "save.success",
-                                Map.of(
-                                    "name",
-                                    d.displayName(),
-                                    "blocks",
-                                    d.blockCount(),
-                                    "entities",
-                                    d.entityCount()));
+                          CompletableFuture<Void> synchronizedDeployment =
+                              !activeHome
+                                  ? CompletableFuture.completedFuture(null)
+                                  : deployments.synchronizeHomeDeployments(
+                                      d,
+                                      homeDeployments,
+                                      capturedEntities);
+                          synchronizedDeployment.whenComplete(
+                              (unused, syncError) ->
+                                  Bukkit.getScheduler()
+                                      .runTask(
+                                          plugin,
+                                          () -> {
+                                            if (syncError != null) {
+                                              handle(p, unwrap(syncError));
+                                              return;
+                                            }
+                                            finishSavedDecoration(
+                                                p,
+                                                d,
+                                                selection,
+                                                packedBlocks,
+                                                packedEntities,
+                                                homeDeployments,
+                                                removeAfterSave,
+                                                keep,
+                                                false);
+                                          }));
                         }));
+  }
+
+  private void finishSavedDecoration(
+      Player player,
+      Decoration decoration,
+      PlayerSelection selection,
+      Set<BlockKey> savedBlocks,
+      Set<UUID> savedEntities,
+      List<Deployment> homeDeployments,
+      boolean removeAfterSave,
+      boolean keepWorld,
+      boolean worldHandled) {
+    if (removeAfterSave
+        && !keepWorld
+        && !worldHandled
+        && !homeDeployments.isEmpty()) {
+      restoreAll(homeDeployments, player)
+          .whenComplete(
+              (unused, error) ->
+                  Bukkit.getScheduler()
+                      .runTask(
+                          plugin,
+                          () -> {
+                            if (error != null) {
+                              handle(player, unwrap(error));
+                              return;
+                            }
+                            finishSavedDecoration(
+                                player,
+                                decoration,
+                                selection,
+                                savedBlocks,
+                                savedEntities,
+                                homeDeployments,
+                                true,
+                                false,
+                                true);
+                          }));
+      return;
+    }
+    if (removeAfterSave && !keepWorld && !worldHandled && homeDeployments.isEmpty())
+      decorationService.removeSelected(savedBlocks, savedEntities);
+
+    Bukkit.getPluginManager()
+        .callEvent(
+            removeAfterSave
+                ? new es.mrdino.decoswap.api.event.DecorationPackEvent(decoration, player)
+                : new es.mrdino.decoswap.api.event.DecorationSaveEvent(decoration, player));
+    for (Player online : Bukkit.getOnlinePlayers())
+      selections.clearChanges(online, decoration.id());
+    selections.finishEdit(player, decoration.id());
+    if (removeAfterSave && !keepWorld) {
+      selection.clear();
+      selections.changed(player);
+      if (homeDeployments.isEmpty()) lang.send(player, "pack.warning");
+      lang.send(player, "pack.success", Map.of("name", decoration.displayName()));
+      return;
+    }
+    selections.clearChanges(player);
+    lang.send(
+        player,
+        "save.success",
+        Map.of(
+            "name",
+            decoration.displayName(),
+            "blocks",
+            decoration.blockCount(),
+            "entities",
+            decoration.entityCount()));
+  }
+
+  private CompletableFuture<Void> restoreAll(List<Deployment> deploymentsToRestore, Player actor) {
+    List<Deployment> ordered = new ArrayList<>(deploymentsToRestore);
+    ordered.sort(Comparator.comparing(Deployment::createdAt).reversed());
+    CompletableFuture<Void> chain = CompletableFuture.completedFuture(null);
+    for (Deployment deployment : ordered)
+      chain =
+          chain.thenCompose(
+              unused -> this.deployments.restoreOnly(deployment, actor, true).thenAccept(result -> {}));
+    return chain;
   }
 
   private void delete(CommandSender sender, String name) throws Exception {
     require(sender, "decoswap.decoration.delete");
     Decoration d = find(name);
-    if (!deployments.forDecoration(d.uuid()).isEmpty()) throw problem("error.active");
+    deployments.detachDecoration(d);
     decorations.delete(d.id());
     for (DecorationGroup g : groups.all()) g.remove(d.id());
     groups.save();
+    for (Player online : Bukkit.getOnlinePlayers()) {
+      selections.finishEdit(online, d.id());
+      selections.clearChanges(online, d.id());
+    }
     lang.send(sender, "delete.success", Map.of("name", d.displayName()));
   }
 
@@ -438,8 +669,9 @@ public final class DecoSwapCommand implements CommandExecutor, TabCompleter {
     Player p = player(sender);
     usage(a, 2, "/ds changes <name>");
     Decoration d = find(a[1]);
+    if (!deployments.isVisibleAtHome(d)) throw problem("error.not-active");
     try {
-      DecorationChanges report = decorationService.detectChanges(p, d, selections.get(p));
+      DecorationChanges report = decorationService.detectChanges(p, d, new PlayerSelection());
       selections.showChanges(p, report);
       if (report.isEmpty()) {
         lang.send(p, "changes.none", Map.of("name", d.displayName()));
@@ -538,30 +770,30 @@ public final class DecoSwapCommand implements CommandExecutor, TabCompleter {
   }
 
   private void deploy(CommandSender sender, String[] a) {
-    Player p = player(sender);
+    Player p = sender instanceof Player player ? player : null;
     usage(
         a,
         2,
         "/ds "
             + (a[0].equalsIgnoreCase("place") ? "place" : "deploy")
-            + " <name> [home|here] [--rotation 0|90|180|270]");
+            + " <name> [home|here] [--rotation 0|90|180|270] [--force]");
     Decoration d = decorations.find(a[1]).orElse(null);
     if (d == null) {
       DecorationGroup group = groups.find(a[1]).orElse(null);
       if (group == null) throw problem("error.not-found", Map.of("name", a[1]));
       require(sender, "decoswap.group.deploy");
       groupService
-          .deploy(group, p)
+          .deploy(group, p, forceArg(sender, a, "decoswap.deploy.force"))
           .whenComplete(
               (v, x) ->
                   Bukkit.getScheduler()
                       .runTask(
                           plugin,
                           () -> {
-                            if (x != null) handle(p, unwrap(x));
+                            if (x != null) handle(sender, unwrap(x));
                             else
                               lang.send(
-                                  p, "group.deploy-success", Map.of("name", group.displayName()));
+                                  sender, "group.deploy-success", Map.of("name", group.displayName()));
                           }));
       return;
     }
@@ -571,7 +803,7 @@ public final class DecoSwapCommand implements CommandExecutor, TabCompleter {
     Anchor target;
     Rotation rotation;
     if (here) {
-      Location l = p.getLocation();
+      Location l = player(sender).getLocation();
       int desired = Math.floorMod(Math.round(l.getYaw() / 90f) * 90, 360);
       int home = Math.floorMod(Math.round(d.homeAnchor().yaw() / 90f) * 90, 360);
       int relative = degrees == Integer.MIN_VALUE ? Math.floorMod(desired - home, 360) : degrees;
@@ -589,26 +821,26 @@ public final class DecoSwapCommand implements CommandExecutor, TabCompleter {
       rotation = Rotation.ofDegrees(degrees == Integer.MIN_VALUE ? 0 : degrees);
       target = d.homeAnchor();
     }
-    boolean force = contains(a, "--force") && sender.hasPermission("decoswap.deploy.force");
-    deployments
-        .deploy(d, target, rotation, p, null, force)
+    boolean force = forceArg(sender, a, "decoswap.deploy.force");
+    (force ? deployments.deployForced(d, target, rotation, p, null)
+        : deployments.deploy(d, target, rotation, p, null, false))
         .whenComplete(
             (v, x) ->
                 Bukkit.getScheduler()
                     .runTask(
                         plugin,
                         () -> {
-                          if (x != null) handle(p, unwrap(x));
+                          if (x != null) handle(sender, unwrap(x));
                           else {
                             lang.send(
-                                p, "deploy.success", Map.of("name", d.displayName(), "id", v.id()));
+                                sender, "deploy.success", Map.of("name", d.displayName(), "id", v.id()));
                             sound(p, Sound.ENTITY_PLAYER_LEVELUP);
                           }
                         }));
   }
 
   private void restore(CommandSender sender, String[] a) {
-    Player p = player(sender);
+    Player p = sender instanceof Player player ? player : null;
     usage(
         a,
         2,
@@ -621,37 +853,48 @@ public final class DecoSwapCommand implements CommandExecutor, TabCompleter {
       if (group == null) throw problem("error.not-found", Map.of("name", a[1]));
       require(sender, "decoswap.group.restore");
       groupService
-          .restore(group, p)
+          .restore(group, p, forceArg(sender, a, "decoswap.restore.force"))
           .whenComplete(
               (v, x) ->
                   Bukkit.getScheduler()
                       .runTask(
                           plugin,
                           () -> {
-                            if (x != null) handle(p, unwrap(x));
+                            if (x != null) handle(sender, unwrap(x));
                             else
                               lang.send(
-                                  p, "group.restore-success", Map.of("name", group.displayName()));
+                                  sender, "group.restore-success", Map.of("name", group.displayName()));
                           }));
       return;
     }
     require(sender, "decoswap.decoration.restore");
-    List<Deployment> matches = deployments.forDecoration(d.uuid());
+    boolean force = forceArg(sender, a, "decoswap.restore.force");
+    List<Deployment> matches = new ArrayList<>(deployments.forDecoration(d.uuid()));
+    if (force) deployments.recovery().stream().map(TransactionJournal.Entry::deployment)
+        .filter(deployment -> deployment.decorationId().equals(d.uuid()))
+        .forEach(matches::add);
+    if (matches.isEmpty()) {
+      Optional<TransactionJournal.Entry> pending = deployments.recovery().stream()
+          .filter(entry -> entry.deployment().decorationId().equals(d.uuid())).findFirst();
+      if (pending.isPresent())
+        throw problem("error.recovery-required", Map.of("name", d.id(), "id", pending.get().id()));
+    }
     Deployment target = null;
-    if (a.length > 2 && !a[2].startsWith("--"))
-      try {
-        UUID id = UUID.fromString(a[2]);
-        target = matches.stream().filter(x -> x.id().equals(id)).findFirst().orElse(null);
-      } catch (IllegalArgumentException ignored) {
-      }
+    if (a.length > 2 && !a[2].startsWith("--")) {
+      String reference = a[2].replace("-", "").toLowerCase(Locale.ROOT);
+      List<Deployment> matchingIds = reference.length() < 4 ? List.of() : matches.stream()
+          .filter(instance -> instance.id().toString().replace("-", "").startsWith(reference)).toList();
+      if (matchingIds.isEmpty())
+        throw problem("error.transaction-not-found", Map.of("reference", a[2]));
+      if (matchingIds.size() > 1)
+        throw problem("error.transaction-ambiguous", Map.of("reference", a[2]));
+      target = matchingIds.getFirst();
+    }
     if (target == null) {
       if (matches.isEmpty()) throw problem("error.not-active");
       if (matches.size() > 1) throw problem("error.ambiguous");
       target = matches.getFirst();
     }
-    boolean force = contains(a, "--force");
-    if (force && !sender.hasPermission("decoswap.restore.force"))
-      throw problem("error.no-permission");
     deployments
         .restore(target, p, force)
         .whenComplete(
@@ -660,10 +903,10 @@ public final class DecoSwapCommand implements CommandExecutor, TabCompleter {
                     .runTask(
                         plugin,
                         () -> {
-                          if (x != null) handle(p, unwrap(x));
+                          if (x != null) handle(sender, unwrap(x));
                           else {
                             lang.send(
-                                p,
+                                sender,
                                 "restore.success",
                                 Map.of(
                                     "name",
@@ -707,6 +950,10 @@ public final class DecoSwapCommand implements CommandExecutor, TabCompleter {
         DecorationGroup g = findGroup(a[2]);
         Decoration d = find(a[3]);
         boolean changed = sub.equals("add") ? g.add(d.id()) : g.remove(d.id());
+        if (!changed)
+          throw problem(
+              sub.equals("add") ? "error.group-already-member" : "error.group-not-member",
+              Map.of("group", g.displayName(), "decoration", d.displayName()));
         groups.save();
         lang.send(
             sender,
@@ -729,38 +976,38 @@ public final class DecoSwapCommand implements CommandExecutor, TabCompleter {
       }
       case "deploy", "place", "show", "enable" -> {
         require(sender, "decoswap.group.deploy");
-        Player p = player(sender);
+        Player p = sender instanceof Player player ? player : null;
         DecorationGroup g = findGroup(a[2]);
         groupService
-            .deploy(g, p)
+            .deploy(g, p, forceArg(sender, a, "decoswap.deploy.force"))
             .whenComplete(
                 (v, x) ->
                     Bukkit.getScheduler()
                         .runTask(
                             plugin,
                             () -> {
-                              if (x != null) handle(p, unwrap(x));
+                              if (x != null) handle(sender, unwrap(x));
                               else
                                 lang.send(
-                                    p, "group.deploy-success", Map.of("name", g.displayName()));
+                                    sender, "group.deploy-success", Map.of("name", g.displayName()));
                             }));
       }
       case "restore", "hide", "disable" -> {
         require(sender, "decoswap.group.restore");
-        Player p = player(sender);
+        Player p = sender instanceof Player player ? player : null;
         DecorationGroup g = findGroup(a[2]);
         groupService
-            .restore(g, p)
+            .restore(g, p, forceArg(sender, a, "decoswap.restore.force"))
             .whenComplete(
                 (v, x) ->
                     Bukkit.getScheduler()
                         .runTask(
                             plugin,
                             () -> {
-                              if (x != null) handle(p, unwrap(x));
+                              if (x != null) handle(sender, unwrap(x));
                               else
                                 lang.send(
-                                    p, "group.restore-success", Map.of("name", g.displayName()));
+                                    sender, "group.restore-success", Map.of("name", g.displayName()));
                             }));
       }
       default -> throw usage("/ds group <create|delete|add|remove|info|list|deploy|restore>");
@@ -773,7 +1020,7 @@ public final class DecoSwapCommand implements CommandExecutor, TabCompleter {
     for (Deployment d : deployments.active())
       lang.send(
           sender,
-          "active.entry",
+          deployments.isPhysicallyHidden(d) ? "active.hidden-entry" : "active.entry",
           Map.of(
               "name",
               d.decorationName(),
@@ -790,11 +1037,21 @@ public final class DecoSwapCommand implements CommandExecutor, TabCompleter {
   private void status(CommandSender sender, String[] a) {
     usage(a, 2, "/ds status <decoration>");
     Decoration d = find(a[1]);
-    int count = deployments.forDecoration(d.uuid()).size();
-    lang.send(
-        sender,
-        count == 0 ? "status.inactive" : "status.active",
-        Map.of("name", d.displayName(), "count", count));
+    List<UUID> pending = deployments.recovery().stream()
+        .filter(e -> e.deployment().decorationId().equals(d.uuid()))
+        .map(TransactionJournal.Entry::id).toList();
+    if (!pending.isEmpty()) {
+      lang.send(sender, "error.recovery-required", Map.of("name", d.displayName(), "id", pending.getFirst()));
+      return;
+    }
+    List<Deployment> registered = deployments.forDecoration(d.uuid());
+    long hidden = registered.stream().filter(deployments::isPhysicallyHidden).count();
+    int visible = registered.size() - (int) hidden;
+    if (visible > 0 || registered.isEmpty())
+      lang.send(sender, visible == 0 ? "status.inactive" : "status.active",
+          Map.of("name", d.displayName(), "count", visible));
+    if (hidden > 0)
+      lang.send(sender, "status.hidden", Map.of("name", d.displayName(), "count", hidden));
   }
 
   private void recovery(CommandSender sender, String[] a) {
@@ -821,16 +1078,12 @@ public final class DecoSwapCommand implements CommandExecutor, TabCompleter {
                 e.deployment().decorationName()));
       return;
     }
-    usage(a, 3, "/ds recovery <inspect|rollback|accept> <id>");
-    UUID id;
-    try {
-      id = UUID.fromString(a[2]);
-    } catch (Exception e) {
-      throw problem("error.not-active");
-    }
-    TransactionJournal.Entry entry =
-        deployments.recovery().stream().filter(e -> e.id().equals(id)).findFirst().orElse(null);
-    if (entry == null) throw problem("error.not-active");
+    if (!Set.of("inspect", "rollback", "accept").contains(sub))
+      throw usage("/ds recovery <list|inspect|rollback|accept>");
+    usage(a, 3, "/ds recovery <inspect|rollback|accept> <name|id-prefix|id>");
+    TransactionJournal.Entry entry = resolveTransaction(a[2],
+        sub.equals("inspect") ? deployments.transactions() : deployments.recovery());
+    UUID id = entry.id();
     if (sub.equals("inspect")) {
       lang.send(
           sender,
@@ -854,7 +1107,7 @@ public final class DecoSwapCommand implements CommandExecutor, TabCompleter {
       if (deployments.recoveryAccept(id)) lang.send(sender, "recovery.accepted", Map.of("id", id));
       else throw problem("error.operation", Map.of("reason", "Could not archive recovery data"));
     } else if (sub.equals("rollback")) {
-      Player p = player(sender);
+      Player p = sender instanceof Player player ? player : null;
       deployments
           .recoveryRollback(id, p)
           .whenComplete(
@@ -863,10 +1116,10 @@ public final class DecoSwapCommand implements CommandExecutor, TabCompleter {
                       .runTask(
                           plugin,
                           () -> {
-                            if (x != null) handle(p, unwrap(x));
+                            if (x != null) handle(sender, unwrap(x));
                             else
                               lang.send(
-                                  p,
+                                  sender,
                                   "restore.success",
                                   Map.of(
                                       "name",
@@ -876,6 +1129,44 @@ public final class DecoSwapCommand implements CommandExecutor, TabCompleter {
                           }));
       lang.send(sender, "recovery.rollback-started", Map.of("id", id));
     } else throw usage("/ds recovery <list|inspect|rollback|accept>");
+  }
+
+  private void inspect(CommandSender sender, String[] args) {
+    String[] expanded = new String[args.length + 1];
+    expanded[0] = "recovery";
+    expanded[1] = "inspect";
+    System.arraycopy(args, 1, expanded, 2, args.length - 1);
+    recovery(sender, expanded);
+  }
+
+  private TransactionJournal.Entry resolveTransaction(
+      String reference, Collection<TransactionJournal.Entry> entries) {
+    Optional<TransactionJournal.Entry> exact = entries.stream()
+        .filter(entry -> entry.id().toString().equalsIgnoreCase(reference)).findFirst();
+    if (exact.isPresent()) return exact.get();
+    String name = Names.normalize(reference);
+    List<TransactionJournal.Entry> matches = entries.stream()
+        .filter(entry -> !name.isBlank()
+            && name.equals(Names.normalize(entry.deployment().decorationName()))).toList();
+    if (matches.isEmpty() && reference.length() >= 4) {
+      String prefix = reference.replace("-", "").toLowerCase(Locale.ROOT);
+      matches = entries.stream().filter(entry ->
+          entry.id().toString().replace("-", "").startsWith(prefix)).toList();
+    }
+    if (matches.isEmpty())
+      throw problem("error.transaction-not-found", Map.of("reference", reference));
+    if (matches.size() > 1)
+      throw problem("error.transaction-ambiguous", Map.of("reference", reference));
+    return matches.getFirst();
+  }
+
+  private List<String> transactionSuggestions(Collection<TransactionJournal.Entry> entries) {
+    List<String> suggestions = new ArrayList<>();
+    for (TransactionJournal.Entry entry : entries) {
+      suggestions.add(entry.id().toString());
+      suggestions.add(Names.normalize(entry.deployment().decorationName()));
+    }
+    return suggestions.stream().distinct().toList();
   }
 
   private void language(CommandSender sender, String[] a) {
@@ -924,22 +1215,39 @@ public final class DecoSwapCommand implements CommandExecutor, TabCompleter {
   }
 
   private void handle(CommandSender sender, Throwable x) {
-    if (x instanceof DeploymentEngine.OverlapException e)
+    if (x instanceof DeploymentEngine.ConflictResolutionException e) {
+      plugin.getLogger().log(java.util.logging.Level.WARNING, e.getMessage(), e);
+      lang.send(sender, "error.force-resolution", Map.of("name", e.decoration(), "id", e.id(),
+          "reason", e.getCause() == null ? e.getMessage() : String.valueOf(e.getCause().getMessage())));
+    } else if (x instanceof DeploymentEngine.OverlapException e) {
       lang.send(sender, "error.overlap", Map.of("count", e.count()));
+      for (UUID id : e.blockers()) lang.send(sender, "deployment.inspect", Map.of("id", id));
+    } else if (x instanceof DeploymentEngine.ActiveDeploymentException e) {
+      lang.send(sender, "error.active");
+      for (UUID id : e.ids()) lang.send(sender, "deployment.inspect", Map.of("id", id));
+    } else if (x instanceof SelectionManager.SelectionLimitException e)
+      lang.send(sender, "error.limit", Map.of("limit", e.limit()));
+    else if (x instanceof DeploymentEngine.RecoveryRequiredException e)
+      lang.send(sender, "error.recovery-required", Map.of("name", e.decoration(), "id", e.ids().getFirst()));
     else if (x instanceof DeploymentEngine.ConflictException e)
       lang.send(sender, "error.conflicts", Map.of("count", e.count(), "id", e.deploymentId()));
     else {
       String message = x.getMessage();
       if (message != null
-          && Set.of("busy", "active", "not-active", "no-selection", "no-anchor", "selection-world")
+          && Set.of("busy", "active", "not-active", "no-selection", "no-anchor", "selection-world", "xmaslights-required", "xmaslights-resave", "xmaslights-invalid", "selection-limit")
               .contains(message)) lang.send(sender, "error." + message);
       else if (message != null && message.startsWith("world-missing:"))
         lang.send(sender, "error.world-missing", Map.of("world", message.substring(14)));
-      else
+      else {
+        plugin.getLogger().log(
+            java.util.logging.Level.WARNING,
+            "Decoration operation failed for " + sender.getName(),
+            x);
         lang.send(
             sender,
             "error.operation",
             Map.of("reason", message == null ? x.getClass().getSimpleName() : message));
+      }
     }
   }
 
@@ -986,6 +1294,12 @@ public final class DecoSwapCommand implements CommandExecutor, TabCompleter {
     return Arrays.stream(a).filter(Objects::nonNull).anyMatch(x -> x.equalsIgnoreCase(v));
   }
 
+  private boolean forceArg(CommandSender sender, String[] args, String permission) {
+    boolean force = contains(args, "--force");
+    if (force && !sender.hasPermission(permission)) throw problem("error.no-permission");
+    return force;
+  }
+
   private int rotationArg(String[] a, int fallback) {
     for (int i = 0; i < a.length - 1; i++)
       if (a[i].equalsIgnoreCase("--rotation"))
@@ -995,6 +1309,15 @@ public final class DecoSwapCommand implements CommandExecutor, TabCompleter {
           throw problem("error.invalid-number", Map.of("value", a[i + 1]));
         }
     return fallback;
+  }
+
+  private boolean sameAnchor(Anchor first, Anchor second) {
+    return first.worldId().equals(second.worldId())
+        && Math.abs(first.x() - second.x()) < .01
+        && Math.abs(first.y() - second.y()) < .01
+        && Math.abs(first.z() - second.z()) < .01
+        && Math.abs(first.yaw() - second.yaw()) < .01
+        && Math.abs(first.pitch() - second.pitch()) < .01;
   }
 
   private String[] prepend(String first, String[] rest) {
@@ -1023,7 +1346,7 @@ public final class DecoSwapCommand implements CommandExecutor, TabCompleter {
   }
 
   private void sound(Player p, Sound s) {
-    if (plugin.settings().sounds()) p.playSound(p.getLocation(), s, .5f, 1.2f);
+    if (p != null && plugin.settings().sounds()) p.playSound(p.getLocation(), s, .5f, 1.2f);
   }
 
   private Map<String, Object> infoMap(Decoration d) {
@@ -1061,10 +1384,13 @@ public final class DecoSwapCommand implements CommandExecutor, TabCompleter {
               "wand",
               "mode",
               "select",
+              "clear",
+              "deselect",
               "undo",
               "anchor",
               "save",
               "update",
+              "edit",
               "pack",
               "delete",
               "info",
@@ -1082,6 +1408,7 @@ public final class DecoSwapCommand implements CommandExecutor, TabCompleter {
               "active",
               "status",
               "recovery",
+              "inspect",
               "language",
               "version"));
     if (a.length == 2)
@@ -1101,11 +1428,12 @@ public final class DecoSwapCommand implements CommandExecutor, TabCompleter {
                     "filter",
                     "cancel"));
         case "anchor" -> match(a[1], List.of("set", "info", "clear"));
+        case "save", "update", "pack" -> match(a[1], saveSuggestions(sender));
         case "decoration" ->
             match(
                 a[1],
                 List.of(
-                    "create", "save", "update", "delete", "info", "list", "pack", "deploy",
+                    "create", "save", "update", "edit", "delete", "info", "list", "pack", "deploy",
                     "restore"));
         case "deploy",
             "place",
@@ -1118,8 +1446,14 @@ public final class DecoSwapCommand implements CommandExecutor, TabCompleter {
             "scan",
             "status",
             "info",
-            "delete" ->
+             "delete" ->
             match(a[1], decorations.all().stream().map(Decoration::id).toList());
+        case "edit" -> {
+          List<String> values =
+              new ArrayList<>(decorations.all().stream().map(Decoration::id).toList());
+          values.add("cancel");
+          yield match(a[1], values);
+        }
         case "group" ->
             match(
                 a[1],
@@ -1127,15 +1461,34 @@ public final class DecoSwapCommand implements CommandExecutor, TabCompleter {
                     "create", "delete", "add", "remove", "info", "list", "deploy", "restore",
                     "place", "show", "enable", "disable", "hide"));
         case "recovery" -> match(a[1], List.of("list", "inspect", "rollback", "accept"));
+        case "inspect" -> match(a[1], transactionSuggestions(deployments.transactions()));
         case "language" -> match(a[1], List.of("auto", "en_US", "es_ES"));
         default -> List.of();
       };
+    if (a.length == 3 && a[0].equalsIgnoreCase("recovery")
+        && Set.of("inspect", "rollback", "accept").contains(a[1].toLowerCase(Locale.ROOT)))
+      return match(a[2], transactionSuggestions(a[1].equalsIgnoreCase("inspect")
+          ? deployments.transactions() : deployments.recovery()));
     if (a.length == 3 && a[0].equalsIgnoreCase("group") && !a[1].equalsIgnoreCase("create"))
       return match(a[2], groups.all().stream().map(DecorationGroup::id).toList());
+    if (a.length == 3
+        && a[0].equalsIgnoreCase("decoration")
+        && Set.of("save", "update", "pack").contains(a[1].toLowerCase(Locale.ROOT)))
+      return match(a[2], saveSuggestions(sender));
     if (a.length == 4
         && a[0].equalsIgnoreCase("group")
-        && (a[1].equalsIgnoreCase("add") || a[1].equalsIgnoreCase("remove")))
-      return match(a[3], decorations.all().stream().map(Decoration::id).toList());
+        && (a[1].equalsIgnoreCase("add") || a[1].equalsIgnoreCase("remove"))) {
+      DecorationGroup group = groups.find(a[2]).orElse(null);
+      if (group == null) return List.of();
+      Collection<String> values =
+          a[1].equalsIgnoreCase("add")
+              ? decorations.all().stream()
+                  .map(Decoration::id)
+                  .filter(id -> !group.members().contains(id))
+                  .toList()
+              : group.members();
+      return match(a[3], values);
+    }
     if (a.length == 3 && a[0].equalsIgnoreCase("select") && a[1].equalsIgnoreCase("region"))
       return match(a[2], List.of("all", "blocks", "entities"));
     return List.of();
@@ -1144,6 +1497,14 @@ public final class DecoSwapCommand implements CommandExecutor, TabCompleter {
   private List<String> match(String prefix, Collection<String> values) {
     String p = prefix.toLowerCase(Locale.ROOT);
     return values.stream().filter(v -> v.toLowerCase(Locale.ROOT).startsWith(p)).sorted().toList();
+  }
+
+  private Collection<String> saveSuggestions(CommandSender sender) {
+    if (sender instanceof Player player) {
+      Optional<String> target = selections.editTarget(player);
+      if (target.isPresent()) return List.of(target.get());
+    }
+    return decorations.all().stream().map(Decoration::id).toList();
   }
 
   private static class CommandProblem extends RuntimeException {

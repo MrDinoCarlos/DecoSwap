@@ -1,6 +1,7 @@
 package es.mrdino.decoswap.decoration;
 
 import es.mrdino.decoswap.DecoSwapPlugin;
+import es.mrdino.decoswap.compat.XmasLightsIntegration;
 import es.mrdino.decoswap.selection.PlayerSelection;
 import es.mrdino.decoswap.serialization.block.BlockSerializerRegistry;
 import es.mrdino.decoswap.serialization.entity.EntitySerializerRegistry;
@@ -14,6 +15,7 @@ import org.bukkit.*;
 import org.bukkit.entity.Entity;
 import org.bukkit.entity.EntityType;
 import org.bukkit.entity.Player;
+import org.bukkit.persistence.PersistentDataType;
 import org.bukkit.plugin.java.JavaPlugin;
 
 public final class DecorationService {
@@ -43,9 +45,11 @@ public final class DecorationService {
             : existing != null ? existing.homeAnchor() : Anchor.from(player.getLocation());
     World world = Bukkit.getWorld(anchor.worldId());
     if (world == null) throw new IllegalStateException("world-missing:" + anchor.worldName());
+    XmasLightsIntegration.expand(selection, player, plugin.getConfig().getInt("selection.max-entities", 10000));
     List<BlockRecord> blockRecords = new ArrayList<>();
     for (BlockKey key : selection.blocks()) {
       if (!key.worldId().equals(world.getUID())) throw new IllegalStateException("selection-world");
+      if (XmasLightsIntegration.originalBlock(world.getBlockAt(key.x(), key.y(), key.z())) != null) continue;
       blockRecords.add(
           blocks.captureTemplate(
               world.getBlockAt(key.x(), key.y(), key.z()),
@@ -58,7 +62,7 @@ public final class DecorationService {
     int next = 0;
     for (UUID uuid : selection.entities()) {
       Entity e = Bukkit.getEntity(uuid);
-      if (e != null) {
+      if (DecorationEntities.isCapturable(e)) {
         if (e.getWorld() != world) throw new IllegalStateException("selection-world");
         ids.put(uuid, next++);
       }
@@ -68,7 +72,7 @@ public final class DecorationService {
       Entity e = Bukkit.getEntity(entry.getKey());
       if (e != null) entityRecords.add(entities.capture(e, anchor, entry.getValue(), ids));
     }
-    if (blockRecords.isEmpty() && entityRecords.isEmpty())
+    if (existing == null && blockRecords.isEmpty() && entityRecords.isEmpty())
       throw new IllegalStateException("no-selection");
     Instant now = Instant.now();
     UUID uuid = existing == null ? UUID.randomUUID() : existing.uuid();
@@ -96,33 +100,260 @@ public final class DecorationService {
 
   public CompletableFuture<Decoration> save(
       Player player, String name, PlayerSelection selection, boolean update) {
+    return save(player, name, selection, update, false);
+  }
+
+  public CompletableFuture<Decoration> save(
+      Player player, String name, PlayerSelection selection, boolean update, boolean mergeExisting) {
     try {
       Decoration existing = repository.find(name).orElse(null);
       if (existing != null && !update)
         return CompletableFuture.failedFuture(
             new java.nio.file.FileAlreadyExistsException(existing.id()));
-      Decoration captured = capture(player, name, selection, existing);
+      PlayerSelection captureSelection =
+          existing != null && mergeExisting
+              ? anchoredCopy(selection, existing.homeAnchor())
+              : selection;
+      Decoration captured = capture(player, name, captureSelection, existing);
+      Decoration saved =
+          existing != null && mergeExisting
+              ? merge(existing, captured, captureSelection)
+              : captured;
       if (plugin.getConfig().getBoolean("operations.save-async", true))
         return CompletableFuture.supplyAsync(
             () -> {
               try {
-                repository.save(captured, existing != null);
-                return captured;
+                repository.save(saved, existing != null);
+                return saved;
               } catch (Exception e) {
                 throw new java.util.concurrent.CompletionException(e);
               }
             });
-      repository.save(captured, existing != null);
-      return CompletableFuture.completedFuture(captured);
+      repository.save(saved, existing != null);
+      return CompletableFuture.completedFuture(saved);
     } catch (Exception e) {
       return CompletableFuture.failedFuture(e);
     }
   }
 
+  /**
+   * Builds the complete current selection for an existing template. This lets an administrator
+   * accept detected changes with /ds save even when the normal selection is empty, and prevents a
+   * partial edit selection from accidentally replacing the rest of the template.
+   */
+  public PlayerSelection resolveExistingSelection(
+      Decoration existing, PlayerSelection explicitSelection) {
+    if (existing == null) return explicitSelection;
+    World world = Bukkit.getWorld(existing.homeAnchor().worldId());
+    if (world == null)
+      throw new IllegalStateException("world-missing:" + existing.homeAnchor().worldName());
+    PlayerSelection resolved = new PlayerSelection();
+    resolved.anchor(existing.homeAnchor());
+    for (BlockRecord expected : existing.blocks()) {
+      int x = (int) Math.floor(existing.homeAnchor().x()) + expected.x();
+      int y = (int) Math.floor(existing.homeAnchor().y()) + expected.y();
+      int z = (int) Math.floor(existing.homeAnchor().z()) + expected.z();
+      if (!world.getBlockAt(x, y, z).getType().isAir())
+        resolved.add(new BlockKey(world.getUID(), x, y, z), Integer.MAX_VALUE);
+    }
+    Set<UUID> used = new HashSet<>();
+    for (EntityRecord expected : existing.entities()) {
+      Entity current =
+          findCurrentEntity(
+              world,
+              existing.homeAnchor(),
+              expected,
+              explicitSelection.entities(),
+              used,
+              existing.uuid());
+      if (current != null) {
+        used.add(current.getUniqueId());
+        resolved.add(current.getUniqueId(), Integer.MAX_VALUE);
+      }
+    }
+    for (BlockKey key : explicitSelection.blocks()) resolved.add(key, Integer.MAX_VALUE);
+    for (UUID id : explicitSelection.entities())
+      if (DecorationEntities.isCapturable(Bukkit.getEntity(id)))
+        resolved.add(id, Integer.MAX_VALUE);
+    return resolved;
+  }
+
+  /** Finds the saved model at home before the GUI's first hide, without adopting other blocks. */
+  public PlayerSelection homeSelectionForHide(Decoration decoration) {
+    PlayerSelection selected = resolveExistingSelection(decoration, new PlayerSelection());
+    if (selected.blocks().isEmpty() && selected.entities().isEmpty()) return selected;
+    if (selected.blocks().size() != decoration.blockCount()
+        || selected.entities().size() != decoration.entityCount())
+      throw new IllegalStateException("incomplete-home-decoration");
+    World world = Bukkit.getWorld(decoration.homeAnchor().worldId());
+    for (BlockRecord expected : decoration.blocks()) {
+      int x = (int) Math.floor(decoration.homeAnchor().x()) + expected.x();
+      int y = (int) Math.floor(decoration.homeAnchor().y()) + expected.y();
+      int z = (int) Math.floor(decoration.homeAnchor().z()) + expected.z();
+      if (world.getBlockAt(x, y, z).getType()
+          != Bukkit.createBlockData(expected.blockData()).getMaterial())
+        throw new IllegalStateException("incomplete-home-decoration");
+    }
+    return selected;
+  }
+
+  private PlayerSelection anchoredCopy(PlayerSelection source, Anchor anchor) {
+    PlayerSelection copy = new PlayerSelection();
+    copy.anchor(anchor);
+    for (BlockKey key : source.blocks()) copy.add(key, Integer.MAX_VALUE);
+    for (UUID id : source.entities()) copy.add(id, Integer.MAX_VALUE);
+    return copy;
+  }
+
+  private Decoration merge(
+      Decoration existing, Decoration selected, PlayerSelection explicitSelection) {
+    Anchor oldAnchor = existing.homeAnchor();
+    Anchor newAnchor = selected.homeAnchor();
+    if (!oldAnchor.worldId().equals(newAnchor.worldId()))
+      throw new IllegalStateException("selection-world");
+
+    int dx = (int) Math.floor(oldAnchor.x()) - (int) Math.floor(newAnchor.x());
+    int dy = (int) Math.floor(oldAnchor.y()) - (int) Math.floor(newAnchor.y());
+    int dz = (int) Math.floor(oldAnchor.z()) - (int) Math.floor(newAnchor.z());
+    Map<RelativeBlock, BlockRecord> mergedBlocks = new LinkedHashMap<>();
+    for (BlockRecord block : existing.blocks()) {
+      BlockRecord rebased =
+          new BlockRecord(
+              block.x() + dx,
+              block.y() + dy,
+              block.z() + dz,
+              block.blockData(),
+              block.pdc(),
+              block.properties(),
+              block.items());
+      mergedBlocks.put(RelativeBlock.of(rebased), rebased);
+    }
+    for (BlockRecord block : selected.blocks())
+      mergedBlocks.put(RelativeBlock.of(block), block);
+
+    double ex = oldAnchor.x() - newAnchor.x();
+    double ey = oldAnchor.y() - newAnchor.y();
+    double ez = oldAnchor.z() - newAnchor.z();
+    Map<Integer, EntityRecord> mergedEntities = new LinkedHashMap<>();
+    for (EntityRecord entity : existing.entities())
+      mergedEntities.put(
+          entity.localId(),
+          new EntityRecord(
+              entity.localId(),
+              entity.type(),
+              entity.x() + ex,
+              entity.y() + ey,
+              entity.z() + ez,
+              entity.yaw(),
+              entity.pitch(),
+              entity.properties(),
+              entity.items(),
+              entity.pdc(),
+              entity.scoreboardTags(),
+              entity.passengers(),
+              entity.leashHolder()));
+
+    int nextId = mergedEntities.keySet().stream().mapToInt(Integer::intValue).max().orElse(-1) + 1;
+    Map<Integer, Integer> remappedIds = new HashMap<>();
+    Set<Integer> claimed = new HashSet<>();
+    List<UUID> selectedIds =
+        explicitSelection.entities().stream()
+            .filter(id -> DecorationEntities.isCapturable(Bukkit.getEntity(id)))
+            .toList();
+    for (EntityRecord entity : selected.entities()) {
+      Integer matched = taggedLocalId(existing, selectedIds, entity.localId());
+      if (matched == null || !mergedEntities.containsKey(matched) || claimed.contains(matched))
+        matched = nearestExactEntity(mergedEntities.values(), entity, claimed);
+      if (matched == null) matched = nextId++;
+      claimed.add(matched);
+      remappedIds.put(entity.localId(), matched);
+    }
+    for (EntityRecord entity : selected.entities()) {
+      int localId = remappedIds.get(entity.localId());
+      List<Integer> passengers =
+          entity.passengers().stream().map(id -> remappedIds.getOrDefault(id, id)).toList();
+      Integer leash =
+          entity.leashHolder() == null
+              ? null
+              : remappedIds.getOrDefault(entity.leashHolder(), entity.leashHolder());
+      mergedEntities.put(
+          localId,
+          new EntityRecord(
+              localId,
+              entity.type(),
+              entity.x(),
+              entity.y(),
+              entity.z(),
+              entity.yaw(),
+              entity.pitch(),
+              entity.properties(),
+              entity.items(),
+              entity.pdc(),
+              entity.scoreboardTags(),
+              passengers,
+              leash));
+    }
+
+    List<BlockRecord> blockRecords =
+        mergedBlocks.values().stream().sorted(BlockRecord.ORDER).toList();
+    List<EntityRecord> entityRecords =
+        mergedEntities.values().stream().sorted(EntityRecord.ORDER).toList();
+    return new Decoration(
+        existing.uuid(),
+        selected.id(),
+        selected.displayName(),
+        selected.schemaVersion(),
+        selected.creatorUuid(),
+        selected.creatorName(),
+        existing.createdAt(),
+        selected.modifiedAt(),
+        selected.sourceMinecraft(),
+        selected.sourcePlugin(),
+        newAnchor,
+        Bounds.of(blockRecords, entityRecords),
+        existing.description(),
+        existing.tags(),
+        Fingerprint.decoration(blockRecords, entityRecords),
+        blockRecords,
+        entityRecords);
+  }
+
+  private Integer taggedLocalId(
+      Decoration existing, List<UUID> selectedIds, int capturedLocalId) {
+    if (capturedLocalId < 0 || capturedLocalId >= selectedIds.size()) return null;
+    Entity entity = Bukkit.getEntity(selectedIds.get(capturedLocalId));
+    if (entity == null) return null;
+    String decorationId =
+        entity
+            .getPersistentDataContainer()
+            .get(DecoSwapPlugin.DECORATION_ID_KEY, PersistentDataType.STRING);
+    if (!existing.uuid().toString().equals(decorationId)) return null;
+    return entity
+        .getPersistentDataContainer()
+        .get(DecoSwapPlugin.LOCAL_ENTITY_ID_KEY, PersistentDataType.INTEGER);
+  }
+
+  private Integer nearestExactEntity(
+      Collection<EntityRecord> existing, EntityRecord selected, Set<Integer> claimed) {
+    return existing.stream()
+        .filter(entity -> !claimed.contains(entity.localId()))
+        .filter(entity -> entity.type().equals(selected.type()))
+        .filter(entity -> entityDistanceSquared(entity, selected) < .01)
+        .min(Comparator.comparingDouble(entity -> entityDistanceSquared(entity, selected)))
+        .map(EntityRecord::localId)
+        .orElse(null);
+  }
+
+  private double entityDistanceSquared(EntityRecord a, EntityRecord b) {
+    double x = a.x() - b.x(), y = a.y() - b.y(), z = a.z() - b.z();
+    return x * x + y * y + z * z;
+  }
+
   public void removeSelected(Player player, PlayerSelection selection) {
+    XmasLightsIntegration.remove(selection.entities(), player);
     for (UUID id : new ArrayList<>(selection.entities())) {
       Entity e = Bukkit.getEntity(id);
-      if (e != null) e.remove();
+      if (DecorationEntities.isCapturable(e)) e.remove();
     }
     for (BlockKey key : selection.blocks()) {
       World world = Bukkit.getWorld(key.worldId());
@@ -132,9 +363,10 @@ public final class DecorationService {
   }
 
   public void removeSelected(Set<BlockKey> selectedBlocks, Set<UUID> selectedEntities) {
+    XmasLightsIntegration.remove(selectedEntities, null);
     for (UUID id : selectedEntities) {
       Entity e = Bukkit.getEntity(id);
-      if (e != null) e.remove();
+      if (DecorationEntities.isCapturable(e)) e.remove();
     }
     for (BlockKey key : selectedBlocks) {
       World world = Bukkit.getWorld(key.worldId());
@@ -162,7 +394,10 @@ public final class DecorationService {
       }
     }
 
-    List<UUID> selected = new ArrayList<>(selection.entities());
+    List<UUID> selected =
+        selection.entities().stream()
+            .filter(id -> DecorationEntities.isCapturable(Bukkit.getEntity(id)))
+            .toList();
     Map<UUID, Integer> localIds = new LinkedHashMap<>();
     for (int i = 0; i < selected.size(); i++) localIds.put(selected.get(i), i);
     List<UUID> changedEntities = new ArrayList<>();
@@ -181,21 +416,24 @@ public final class DecorationService {
       List<Entity> candidates = new ArrayList<>();
       for (UUID id : selected) {
         Entity candidate = Bukkit.getEntity(id);
-        if (candidate != null
+        if (DecorationEntities.isCapturable(candidate)
             && candidate.getWorld() == world
             && !used.contains(id)
-            && (expectedType == null || candidate.getType() == expectedType))
+            && XmasLightsIntegration.matches(expected, candidate, expectedType)
+            && belongsToDecoration(candidate, decoration.uuid()))
           candidates.add(candidate);
       }
       for (Entity candidate : world.getNearbyEntities(expectedLocation, 4, 4, 4))
-        if (!(candidate instanceof Player)
-            && !candidate.getPersistentDataContainer().has(DecoSwapPlugin.VISUAL_KEY)
+        if (DecorationEntities.isCapturable(candidate)
             && !used.contains(candidate.getUniqueId())
-            && (expectedType == null || candidate.getType() == expectedType)
+            && XmasLightsIntegration.matches(expected, candidate, expectedType)
+            && belongsToDecoration(candidate, decoration.uuid())
             && candidates.stream().noneMatch(e -> e.getUniqueId().equals(candidate.getUniqueId())))
           candidates.add(candidate);
       candidates.sort(
-          Comparator.comparingDouble(e -> e.getLocation().distanceSquared(expectedLocation)));
+          Comparator.comparingInt(
+                  (Entity entity) -> entityPriority(entity, decoration.uuid(), expected.localId()))
+              .thenComparingDouble(e -> e.getLocation().distanceSquared(expectedLocation)));
       Entity entity = candidates.isEmpty() ? null : candidates.getFirst();
       if (entity == null) {
         BlockKey location =
@@ -259,6 +497,67 @@ public final class DecorationService {
         entityDetails);
   }
 
+  private Entity findCurrentEntity(
+      World world,
+      Anchor anchor,
+      EntityRecord expected,
+      Collection<UUID> preferred,
+      Set<UUID> used,
+      UUID decorationId) {
+    NamespacedKey typeKey = NamespacedKey.fromString(expected.type());
+    EntityType expectedType = typeKey == null ? null : Registry.ENTITY_TYPE.get(typeKey);
+    Location expectedLocation =
+        new Location(
+            world,
+            anchor.x() + expected.x(),
+            anchor.y() + expected.y(),
+            anchor.z() + expected.z());
+    List<Entity> candidates = new ArrayList<>();
+    for (UUID id : preferred) {
+      Entity candidate = Bukkit.getEntity(id);
+      if (DecorationEntities.isCapturable(candidate)
+          && candidate.getWorld() == world
+          && !used.contains(id)
+          && XmasLightsIntegration.matches(expected, candidate, expectedType)
+          && belongsToDecoration(candidate, decorationId)) candidates.add(candidate);
+    }
+    for (Entity candidate : world.getNearbyEntities(expectedLocation, 4, 4, 4))
+      if (DecorationEntities.isCapturable(candidate)
+          && !used.contains(candidate.getUniqueId())
+          && XmasLightsIntegration.matches(expected, candidate, expectedType)
+          && belongsToDecoration(candidate, decorationId)
+          && candidates.stream().noneMatch(e -> e.getUniqueId().equals(candidate.getUniqueId())))
+        candidates.add(candidate);
+    return candidates.stream()
+        .min(
+            Comparator.comparingInt(
+                    (Entity entity) -> entityPriority(entity, decorationId, expected.localId()))
+                .thenComparingDouble(e -> e.getLocation().distanceSquared(expectedLocation)))
+        .orElse(null);
+  }
+
+  private boolean belongsToDecoration(Entity entity, UUID decorationId) {
+    String owner =
+        entity
+            .getPersistentDataContainer()
+            .get(DecoSwapPlugin.DECORATION_ID_KEY, PersistentDataType.STRING);
+    return owner == null || owner.equals(decorationId.toString());
+  }
+
+  private int entityPriority(Entity entity, UUID decorationId, int localId) {
+    String owner =
+        entity
+            .getPersistentDataContainer()
+            .get(DecoSwapPlugin.DECORATION_ID_KEY, PersistentDataType.STRING);
+    Integer currentLocal =
+        entity
+            .getPersistentDataContainer()
+            .get(DecoSwapPlugin.LOCAL_ENTITY_ID_KEY, PersistentDataType.INTEGER);
+    if (decorationId.toString().equals(owner) && Objects.equals(currentLocal, localId)) return 0;
+    if (decorationId.toString().equals(owner)) return 1;
+    return 2;
+  }
+
   private BlockKey blockKey(Location location) {
     return new BlockKey(
         location.getWorld().getUID(),
@@ -312,5 +611,11 @@ public final class DecorationService {
         if (!Arrays.equals(expected.items().get(slot), actual.items().get(slot))) return false;
     }
     return true;
+  }
+
+  private record RelativeBlock(int x, int y, int z) {
+    private static RelativeBlock of(BlockRecord block) {
+      return new RelativeBlock(block.x(), block.y(), block.z());
+    }
   }
 }
